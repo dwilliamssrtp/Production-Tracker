@@ -745,6 +745,11 @@ function supaRoute(action, a){
 
     case 'scaleStatus':       return ['api_scale_status', {p_token: t}];
     case 'createScaleDevice': return ['api_create_scale_device', {p_token: t, p_name: a.name}];
+    case 'scaleAdmin':        return ['api_scale_admin', {p_token: t}];
+    case 'assignScaleFeed':   return ['api_assign_scale_feed', {p_token: t, p_serial: a.serial, p_role: a.role}];
+    case 'updateScaleRole':   return ['api_update_scale_role', {p_token: t, p_key: a.key, p_label: a.label, p_active: a.active}];
+    case 'labelScaleFeed':    return ['api_label_scale_feed', {p_token: t, p_serial: a.serial, p_label: a.label}];
+    case 'forgetScaleFeed':   return ['api_forget_scale_feed', {p_token: t, p_serial: a.serial}];
     case 'listRecipes':  return ['api_list_recipes',  {p_token: t}];
     case 'saveRecipe':   return ['api_save_recipe',   {
       p_token: t, p_id: a.id || null, p_name: a.name, p_product_code: a.productCode || '',
@@ -1699,7 +1704,21 @@ function viewAdmin(){
   return '<div id="adminRoot"><p class="muted">Loading&hellip;</p></div>';
 }
 
-function bindAdmin(){ loadAdmin(); }
+function bindAdmin(){
+  loadAdmin();
+  loadScaleAdmin();
+  /* A live weight is the whole point of this screen - it is how you tell which
+     physical scale is which - so it refreshes itself. The timer is cleared on
+     the way out rather than left running behind every other view. */
+  if (STATE.scaleAdminTimer) clearInterval(STATE.scaleAdminTimer);
+  STATE.scaleAdminTimer = setInterval(function(){
+    if (STATE.view !== 'admin') { clearInterval(STATE.scaleAdminTimer); STATE.scaleAdminTimer = null; return; }
+    // Don't yank an input out from under someone mid-edit.
+    var a = document.activeElement;
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'SELECT') && a.closest && a.closest('#scAdminRoot')) return;
+    loadScaleAdmin();
+  }, 5000);
+}
 
 function loadAdmin(){
   // One request for the whole panel. It was three, and on Apps Script the round trip is
@@ -1761,6 +1780,11 @@ function renderAdmin(){
    * sits unattended next to a USB port anyone can reach, so the worst a lifted key buys
    * is fake weights — it cannot read or write anything else in the tracker. Only the
    * hash is stored, so a lost key is reissued rather than recovered. */
+  '<section class="card">' +
+    '<h2>Floor scales</h2>' +
+    '<div id="scAdminRoot"><p class="muted">Loading&hellip;</p></div>' +
+  '</section>' +
+
   '<section class="card">' +
     '<h2>Floor scale device key</h2>' +
     '<p class="muted" style="margin-top:0">For the scale agent on the factory laptop. It can only write scale weights &mdash; it is not a login. The key is shown once and never again; if it is lost, make a new one.</p>' +
@@ -2169,6 +2193,152 @@ function scalesFieldsHtml(section, wo){
         '<div style="padding-bottom:8px">'+live+'</div>' +
       '</div>';
     }).join('');
+}
+
+/* ===================== SCALE ADMIN =====================
+ *
+ * A physical adapter and an extruder are separate things here, and the mapping
+ * lives in the database rather than in a config file on the factory laptop.
+ * That is what makes a scale identifiable by hand: plug it in, watch it appear
+ * with a live weight, lean on it, see which row moves, pick its extruder.
+ *
+ * It also lets one extruder be fed by several scales - Coverline is one
+ * extruder on two scales - which is a sum, not a second extruder.
+ */
+function scaleAgeText(s){
+  if (s.AgeSeconds === null || s.AgeSeconds === undefined) return 'never reported';
+  var a = s.AgeSeconds;
+  if (a < 60) return a + 's ago';
+  if (a < 3600) return Math.round(a / 60) + ' min ago';
+  return Math.round(a / 3600) + ' h ago';
+}
+
+function scaleWeightCell(s){
+  if (s.Lb === null || s.Lb === undefined || s.Lb === '') {
+    return '<span class="muted">&mdash;</span>';
+  }
+  // Stale is shown rather than hidden: a number with no age next to it is how
+  // a frozen weight gets mistaken for a live one.
+  return '<b>' + esc(String(s.Lb)) + ' lb</b>' +
+    (s.Stale ? ' <span class="suspect">stale</span>' : '') +
+    (!s.Stable && !s.Stale ? ' <span class="muted">moving</span>' : '');
+}
+
+function renderScaleAdmin(){
+  var root = E('scAdminRoot');
+  if (!root) return;
+  var d = STATE.scaleAdmin;
+  if (!d) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
+
+  var roles = d.roles || [], feeds = d.feeds || [];
+
+  var roleRows = roles.map(function(r){
+    return '<tr>' +
+      '<td class="l"><input data-role-label="'+esc(r.Key)+'" value="'+esc(r.Label)+'" style="width:100%"></td>' +
+      '<td class="l"><span class="muted">'+esc(r.Section)+'</span></td>' +
+      '<td>'+r.Feeds+'</td>' +
+      '<td>'+(r.Active ? '<span class="ok">In use</span>' : '<span class="muted">Not wired</span>')+'</td>' +
+      '<td><button class="btn sm" data-role-toggle="'+esc(r.Key)+'" data-to="'+(r.Active?'0':'1')+'">'+
+        (r.Active?'Mark not wired':'Mark in use')+'</button></td>' +
+    '</tr>';
+  }).join('');
+
+  var opts = function(sel){
+    return '<option value="">&mdash; not assigned &mdash;</option>' +
+      roles.map(function(r){
+        return '<option value="'+esc(r.Key)+'"'+(r.Key===sel?' selected':'')+'>'+
+          esc(r.Label)+' ('+esc(r.Section)+')</option>';
+      }).join('');
+  };
+
+  var feedRows = feeds.length ? feeds.map(function(f){
+    return '<tr>' +
+      '<td class="l"><code>'+esc(f.Serial)+'</code></td>' +
+      '<td class="l"><input data-feed-label="'+esc(f.Serial)+'" value="'+esc(f.Label||'')+'" placeholder="e.g. by the backer" style="width:100%"></td>' +
+      '<td>'+scaleWeightCell(f)+'</td>' +
+      '<td><span class="muted">'+esc(scaleAgeText(f))+'</span></td>' +
+      '<td><select data-feed-role="'+esc(f.Serial)+'">'+opts(f.AssignedTo)+'</select></td>' +
+      '<td>'+(f.AssignedTo ? '' :
+        '<button class="btn sm danger" data-feed-forget="'+esc(f.Serial)+'">Forget</button>')+'</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="6" class="muted">No scale has reported yet. Plug an adapter in and start the agent; it will appear here on its own.</td></tr>';
+
+  root.innerHTML =
+    '<p class="muted" style="margin-top:0">Each row below is a physical adapter. To work out which is which, lean on a scale and watch which weight moves &mdash; then pick its extruder. Assigning more than one adapter to the same extruder adds their weights together, which is how one Coverline extruder on two scales is handled.</p>' +
+    '<table class="tbl"><thead><tr><th>Adapter</th><th>Where it is</th><th>Reading</th><th>Last heard</th><th>Feeds which extruder</th><th></th></tr></thead>' +
+    '<tbody>'+feedRows+'</tbody></table>' +
+
+    '<h3 style="margin-top:16px">Extruders</h3>' +
+    '<p class="muted" style="margin-top:0">Only ones marked <b>in use</b> can be switched on for a work order. Leave an unwired extruder off, or a controller can tick it and collect rows that will never have a weight.</p>' +
+    '<table class="tbl"><thead><tr><th>Name</th><th>Section</th><th>Scales</th><th>Status</th><th></th></tr></thead>' +
+    '<tbody>'+roleRows+'</tbody></table>' +
+
+    '<div class="row" style="margin-top:10px">' +
+      '<button class="btn sm" id="scAdminRefresh">Refresh</button>' +
+      '<span class="muted" style="align-self:center">Updates on its own every few seconds.</span>' +
+    '</div>';
+
+  bindScaleAdmin(root);
+}
+
+function loadScaleAdmin(){
+  return apiGet('scaleAdmin').then(function(d){
+    STATE.scaleAdmin = d;
+    renderScaleAdmin();
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    var r = E('scAdminRoot');
+    if (r) r.innerHTML = '<p class="flag">'+esc(err.message)+'</p>';
+  });
+}
+
+function bindScaleAdmin(root){
+  var refresh = E('scAdminRefresh');
+  if (refresh) refresh.addEventListener('click', loadScaleAdmin);
+
+  root.querySelectorAll('[data-feed-role]').forEach(function(sel){
+    sel.addEventListener('change', function(){
+      var serial = sel.getAttribute('data-feed-role');
+      apiPost('assignScaleFeed', {serial: serial, role: sel.value})
+        .then(function(){ toast(sel.value ? 'Assigned.' : 'Unassigned.'); return loadScaleAdmin(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); loadScaleAdmin(); });
+    });
+  });
+
+  root.querySelectorAll('[data-feed-label]').forEach(function(inp){
+    // On blur rather than on keypress: a save per character would be a request
+    // per character, and the refresh would fight the cursor.
+    inp.addEventListener('blur', function(){
+      apiPost('labelScaleFeed', {serial: inp.getAttribute('data-feed-label'), label: inp.value})
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-role-label]').forEach(function(inp){
+    inp.addEventListener('blur', function(){
+      apiPost('updateScaleRole', {key: inp.getAttribute('data-role-label'), label: inp.value, active: null})
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-role-toggle]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      apiPost('updateScaleRole', {key: btn.getAttribute('data-role-toggle'), label: null,
+                                  active: btn.getAttribute('data-to') === '1'})
+        .then(function(){ STATE.scales = null; return loadScaleAdmin(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-feed-forget]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var serial = btn.getAttribute('data-feed-forget');
+      if (!confirm('Forget scale ' + serial + '?\n\nIts recorded weights are deleted with it. Do this only for an adapter that is gone for good.')) return;
+      apiPost('forgetScaleFeed', {serial: serial})
+        .then(function(res){ toast('Forgotten — ' + res.samplesDeleted + ' reading(s) deleted.'); return loadScaleAdmin(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
 }
 
 function collectScalesForm(){
@@ -3941,7 +4111,25 @@ function viewDashboard(){
 
 function bindDashboard(){
   loadDashboard();
+  ensureScales();
   STATE.dashTimer = pollEvery(loadDashboard, 60000);
+  /* Scale weights move far faster than the dashboard's own 20s cycle, and a
+     last-heard age that is itself a minute stale would be worse than none. */
+  if (STATE.dashScaleTimer) clearInterval(STATE.dashScaleTimer);
+  STATE.dashScaleTimer = setInterval(function(){
+    if (STATE.view !== 'dashboard') { clearInterval(STATE.dashScaleTimer); STATE.dashScaleTimer = null; return; }
+    apiGet('scaleStatus', {}).then(function(d){
+      STATE.scales = (d && d.scales) || [];
+      STATE.scaleMaterials = (d && d.materials) || [];
+      // Repaint ONLY the strip. Re-rendering the whole board every ten seconds
+      // would fight anyone mid-drag of a reel, and the reels have not changed.
+      var existing = E('scaleStrip');
+      if (!existing) return;
+      var holder = document.createElement('div');
+      holder.innerHTML = scaleStripHtml();
+      if (holder.firstChild) existing.replaceWith(holder.firstChild);
+    }).catch(function(){ });
+  }, 10000);
 }
 
 function loadDashboard(){
@@ -4173,6 +4361,34 @@ function renameWorkOrder(code, reels, onDone){
     .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
 }
 
+/* The scale strip exists for one reason: a dead agent is otherwise invisible.
+ * Weights simply stop being recorded, readings keep going in without them, and
+ * nobody finds out until somebody opens a report weeks later and sees a gap.
+ * So each wired scale shows its weight AND how long since it was last heard. */
+function scaleStripHtml(){
+  if (!STATE.scales || !STATE.scales.length) return '';
+  var live = STATE.scales.filter(function(s){ return s.Active; });
+  if (!live.length) return '';
+
+  return '<section class="card no-print" id="scaleStrip" style="padding:8px 12px">' +
+    '<div class="row" style="gap:16px;flex-wrap:wrap;align-items:center">' +
+      '<b style="font-size:11px">Floor scales</b>' +
+      live.map(function(s){
+        var dead = s.Stale || s.Lb === null || s.Lb === undefined || s.Lb === '';
+        var val  = dead ? '<span class="suspect">no reading</span>'
+                        : '<b>' + esc(String(s.Lb)) + ' lb</b>';
+        // The age is the part that matters. A weight on its own cannot tell you
+        // whether it is live or frozen, and a frozen one looks like a measurement.
+        var age  = (s.AgeSeconds === null || s.AgeSeconds === undefined)
+                    ? 'never reported' : scaleAgeText(s);
+        var missing = (s.Feeds === 0) ? ' <span class="muted">(no scale assigned)</span>'
+                    : (s.Reporting < s.Feeds ? ' <span class="suspect">('+s.Reporting+' of '+s.Feeds+' scales reporting)</span>' : '');
+        return '<span>' + esc(s.Label) + ': ' + val +
+               ' <span class="muted" style="font-size:10px">' + esc(age) + '</span>' + missing + '</span>';
+      }).join('') +
+    '</div></section>';
+}
+
 function renderDashboard(d){
   var root = E('dashRoot');
   if (!root) return;
@@ -4185,6 +4401,7 @@ function renderDashboard(d){
       '<button class="btn" data-nav="archive">View archive</button>' +
       '<button class="btn pri" data-nav="tv">Open TV view</button>' +
     '</div>' +
+    scaleStripHtml() +
     (d.active.length ? groupsHtml : '<section class="card"><p class="muted">No active work orders.</p></section>') +
     '<div class="muted no-print" style="margin:4px 0 14px;font-size:10px">Auto-refreshing every 20s &middot; server time '+fmtTime(d.serverTime)+'</div>' +
     '<section class="card"><h2>Recently completed</h2>' +

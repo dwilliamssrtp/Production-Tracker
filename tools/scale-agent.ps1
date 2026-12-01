@@ -67,7 +67,7 @@ function Read-AgentConfig {
     throw "No config at $Path. Copy scale-agent.config.example.json to scale-agent.config.json and fill it in."
   }
   $c = Get-Content $Path -Raw | ConvertFrom-Json
-  foreach ($req in 'apiUrl', 'apiKey', 'deviceKey', 'scales') {
+  foreach ($req in 'apiUrl', 'apiKey', 'deviceKey') {
     if (-not $c.$req) { throw "Config is missing '$req'." }
   }
   if (-not $c.changeLb)         { $c | Add-Member changeLb 5 -Force }
@@ -98,6 +98,54 @@ function Get-SerialPortMap {
     Write-AgentLog "Could not read the device list: $($_.Exception.Message)" 'WARN'
   }
   return $map
+}
+
+<#
+  What this agent reports is "adapter A94RUT07A reads 56 lb" - never "the liner
+  reads 56 lb". Which extruder an adapter feeds is decided in the tracker, where
+  somebody can see the weight move and say what it is. That means a new scale is
+  plug-and-play: it appears in Admin with a live reading, waiting to be named.
+
+  With no "scales" list in the config, every adapter that has a hardware serial
+  is picked up automatically. Ports without one - the Intel AMT console is the
+  usual example - are left alone, since they are not scales.
+#>
+function Get-ScaleFeeds {
+  param($Cfg)
+  $found = @()
+  try {
+    Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+      Where-Object { $_.Name -match '\((COM\d+)\)' } |
+      ForEach-Object {
+        $port = $Matches[1]
+        $serial = ''
+        if ($_.DeviceID -match '\+([A-Z0-9]+)A?\\') { $serial = $Matches[1] }
+        $found += [pscustomobject]@{ Port = $port; Serial = $serial; Name = $_.Name }
+      }
+  } catch { }
+
+  $listed = @($Cfg.scales)
+  if ($listed.Count -and $listed[0]) {
+    # An explicit list still works, for a machine where auto-discovery picks up
+    # something it should not.
+    return @($listed | ForEach-Object {
+      $want = $_
+      $hit = $found | Where-Object { ($want.serial -and $_.Serial -eq $want.serial) -or
+                                     (-not $want.serial -and $_.Port -eq $want.port) } | Select-Object -First 1
+      $ser = if ($want.serial) { $want.serial } elseif ($hit -and $hit.Serial) { $hit.Serial } else { 'port:' + $want.port }
+      [pscustomobject]@{
+        scale  = $ser                                     # the key everything is tracked by
+        serial = $ser
+        port   = if ($hit) { $hit.Port } else { $want.port }
+        baud   = if ($want.baud) { [int]$want.baud } else { 9600 }
+        name   = if ($hit) { $hit.Name } else { '' }
+      }
+    })
+  }
+
+  return @($found | Where-Object { $_.Serial } | ForEach-Object {
+    [pscustomobject]@{ scale = $_.Serial; serial = $_.Serial; port = $_.Port; baud = 9600; name = $_.Name }
+  })
 }
 
 function Get-ScaleBaud {
@@ -196,7 +244,7 @@ function Test-ShouldPost {
 
 function New-Sample {
   param([string]$Scale, $Reading)
-  @{ scale = $Scale; lb = $Reading.Lb; stable = $Reading.Stable; net = $Reading.Net
+  @{ serial = $Scale; lb = $Reading.Lb; stable = $Reading.Stable; net = $Reading.Net
      spread = $Reading.Spread; n = $Reading.N
      at = (Get-Now).ToUniversalTime().ToString('o') }
 }
@@ -302,13 +350,35 @@ if ($ListPorts) {
 
 if ($Install) { Install-AgentTask; return }
 
-$cfg = Read-AgentConfig -Path $Config
-$dry = if ($DryRun) { ', DRY RUN' } else { '' }
-Write-AgentLog "Starting. $(@($cfg.scales).Count) scale(s), change >= $($cfg.changeLb) lb, heartbeat $($cfg.heartbeatSeconds)s$dry"
+$cfg   = Read-AgentConfig -Path $Config
+$feeds = Get-ScaleFeeds -Cfg $cfg
+$dry   = if ($DryRun) { ', DRY RUN' } else { '' }
+Write-AgentLog "Starting. $(@($feeds).Count) adapter(s), change >= $($cfg.changeLb) lb, heartbeat $($cfg.heartbeatSeconds)s$dry"
+foreach ($f in $feeds) { Write-AgentLog "  $($f.serial) on $($f.port)  $($f.name)" }
 
 $windows = @{}
 $ports   = @{}
 $buffers = @{}
+$lastFrameAt = @{}   # last frame that PARSED
+$lastByteAt  = @{}   # last byte of any kind - garbage counts
+$lastRaw     = @{}   # a sample of it, for when those two disagree
+$postCount   = @{}
+$mutedWarned = @{}
+
+# State is created per adapter and has to exist before that adapter is read, so
+# a scale plugged in while the agent is already running gets it too.
+function Initialize-FeedState {
+  param($Feed)
+  if ($windows.ContainsKey($Feed.scale)) { return }
+  $windows[$Feed.scale]     = New-ScaleWindow
+  $buffers[$Feed.scale]     = ''
+  $ports[$Feed.scale]       = $null
+  $lastFrameAt[$Feed.scale] = $null
+  $lastByteAt[$Feed.scale]  = $null
+  $lastRaw[$Feed.scale]     = ''
+  $postCount[$Feed.scale]   = 0
+  $mutedWarned[$Feed.scale] = $false
+}
 
 if ($Replay) {
   # Replaying a capture exercises the whole pipeline - parse, window, median,
@@ -344,9 +414,8 @@ if ($Replay) {
 }
 
 $portMap = Get-SerialPortMap
-foreach ($s in $cfg.scales) {
-  $windows[$s.scale] = New-ScaleWindow
-  $buffers[$s.scale] = ''
+foreach ($s in $feeds) {
+  Initialize-FeedState -Feed $s
   try {
     $ports[$s.scale] = Open-ScalePort -ScaleCfg $s -PortMap $portMap
     Write-AgentLog "Scale '$($s.scale)' listening on $($ports[$s.scale].PortName)"
@@ -379,20 +448,11 @@ if (@($ports.Values | Where-Object { $_ }).Count -eq 0) {
   So: say when the first weight lands, warn when a port is open but mute, and
   print a summary now and then so a healthy agent still proves it is alive.
 #>
-$lastFrameAt = @{}   # last frame that PARSED
-$lastByteAt  = @{}   # last byte of any kind - garbage counts
-$lastRaw     = @{}   # a sample of it, for when those two disagree
-$postCount   = @{}
-$mutedWarned = @{}
-foreach ($s in $cfg.scales) {
-  $lastFrameAt[$s.scale] = $null; $lastByteAt[$s.scale] = $null; $lastRaw[$s.scale] = ''
-  $postCount[$s.scale] = 0; $mutedWarned[$s.scale] = $false
-}
 $startedAt    = Get-Date
 $lastSummary  = Get-Date
 $lastReopen   = Get-Date
 while ($true) {
-  foreach ($s in $cfg.scales) {
+  foreach ($s in $feeds) {
     $sp = $ports[$s.scale]
     if ($null -eq $sp -or -not $sp.IsOpen) { continue }
     try {
@@ -429,7 +489,7 @@ while ($true) {
   }
 
   $due = @()
-  foreach ($s in $cfg.scales) {
+  foreach ($s in $feeds) {
     $w = $windows[$s.scale]
     $r = Get-WindowReading -Window $w -SettledSpreadLb $cfg.settledSpreadLb
     if (Test-ShouldPost -Window $w -Reading $r -Cfg $cfg) {
@@ -466,7 +526,7 @@ while ($true) {
 
   # An open port that never says anything is the failure this agent used to
   # report by staying quiet. Name it instead, with the thing to go and check.
-  foreach ($s in $cfg.scales) {
+  foreach ($s in $feeds) {
     $sp = $ports[$s.scale]
     if ($null -eq $sp -or -not $sp.IsOpen) { continue }
     if ($mutedWarned[$s.scale]) { continue }
@@ -502,7 +562,7 @@ while ($true) {
   # database - the log is what somebody reads when standing at the machine.
   if (((Get-Date) - $lastSummary).TotalMinutes -ge 5) {
     $lastSummary = Get-Date
-    foreach ($s in $cfg.scales) {
+    foreach ($s in $feeds) {
       $age = if ($lastFrameAt[$s.scale]) { [int]((Get-Date) - $lastFrameAt[$s.scale]).TotalSeconds } else { $null }
       $last = if ($windows[$s.scale].LastPostLb -ne $null) { "$($windows[$s.scale].LastPostLb) lb" } else { 'none' }
       Write-AgentLog ("Scale '{0}': {1} post(s), last {2}, newest frame {3}" -f `
@@ -515,11 +575,26 @@ while ($true) {
   if (((Get-Date) - $lastReopen).TotalSeconds -ge 10) {
     $lastReopen = Get-Date
     $portMap = Get-SerialPortMap
-    foreach ($s in $cfg.scales) {
+
+    # Re-discover rather than only re-open: an adapter plugged in while this is
+    # running should start reporting on its own. That is what makes adding the
+    # next scale a matter of plugging it in and naming it in the tracker.
+    $now = Get-ScaleFeeds -Cfg $cfg
+    foreach ($f in $now) {
+      if (-not $windows.ContainsKey($f.scale)) {
+        Initialize-FeedState -Feed $f
+        $feeds += $f
+        Write-AgentLog "New adapter found: $($f.serial) on $($f.port). It will appear in the tracker once it reports."
+      }
+    }
+
+    foreach ($s in $feeds) {
       if ($null -ne $ports[$s.scale] -and $ports[$s.scale].IsOpen) { continue }
+      # Use the port the adapter is on NOW - Windows renumbers them.
+      $cur = $now | Where-Object { $_.scale -eq $s.scale } | Select-Object -First 1
       try {
-        $ports[$s.scale] = Open-ScalePort -ScaleCfg $s -PortMap $portMap
-        Write-AgentLog "Scale '$($s.scale)' reconnected on $($ports[$s.scale].PortName)"
+        $ports[$s.scale] = Open-ScalePort -ScaleCfg ($(if ($cur) { $cur } else { $s })) -PortMap $portMap
+        Write-AgentLog "Adapter $($s.serial) connected on $($ports[$s.scale].PortName)"
       } catch { }
     }
   }

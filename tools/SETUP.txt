@@ -1,0 +1,85 @@
+SRTP FLOOR SCALE AGENT - SETUP
+==============================
+
+This folder makes a factory computer send its scale weights to the production
+tracker. Nothing gets installed: it is all built into Windows.
+
+Copy this whole folder to the computer first - somewhere permanent such as
+C:\SRTP\scale-agent. NOT the Desktop and NOT the USB stick, because the last
+step registers this location to run at every boot.
+
+Then double-click  0-START-HERE.cmd  and follow it.
+
+
+WHAT YOU NEED
+-------------
+  * A USB-to-RS232 adapter with an FTDI chipset, one per scale
+  * A straight-through DB9 serial cable, one per scale (NOT null-modem)
+  * A device key from the tracker: Admin tab > Floor scale device key > Create.
+    It is shown once. Copy it before you navigate away.
+
+
+ON EACH SCALE INDICATOR (INSCALE LP7510A)
+-----------------------------------------
+Hold PRINT, then press TOTAL, to open the settings menu.
+Move with ZERO (up) and TARE (down). PRINT shows and confirms a value.
+
+  C18 = 4    PC continuous sending
+  C19 = 3    9600 baud
+  C12 = 0    locks out the lb/kg key
+
+Exit with PRINT then TOTAL. That is the route that SAVES.
+
+C12 matters more than it looks. If somebody presses lb/kg the weight changes
+by 2.2x and nothing in the data can warn us, because the indicator reports the
+unit wrongly either way.
+
+Afterwards, power the indicator off and on, go back in, and check C18 still
+reads 4. If it reverted, it was not saved and the exit route was wrong.
+
+
+WHICH USB PORT
+--------------
+Use the same USB port every time and mark it. A port that enumerates the
+adapter fine but carries no data looks exactly like a broken scale, and that
+has already cost us an afternoon once.
+
+
+ADDING MORE SCALES LATER
+------------------------
+Plug the adapter in. That is all.
+
+The agent finds new adapters on its own within ten seconds and starts
+reporting them. Each shows up in the tracker under Admin > Floor scales with
+a live weight. To work out which is which, lean on a scale and watch which row
+moves, then pick its extruder from the dropdown.
+
+Assigning two adapters to the same extruder adds their weights together, which
+is how one Coverline extruder sitting on two scales is handled.
+
+
+IF SOMETHING IS WRONG
+---------------------
+Double-click  5-CHECK.cmd . It checks the task, the process, the network, the
+config, posts a test weight, and prints the last 20 log lines. Send the whole
+window to Claude.
+
+scale-agent.log in this folder records every start, first frame, first weight
+and failure. A healthy agent is quiet in it apart from a summary line every
+five minutes - the database is where the weights are.
+
+Two warnings worth knowing apart:
+
+  "NOT ONE BYTE has arrived"      Nothing on the wire. Cable, connector or
+                                  indicator. NOT the settings - a wrong C18
+                                  or C19 still produces bytes.
+
+  "data IS arriving but none of
+   it parses"                     Wrong speed or wrong output mode. The raw
+                                  text and hex are printed with it.
+
+
+AFTER A REBOOT
+--------------
+Nothing. The agent is registered to start at boot and to restart itself if it
+dies. Just make sure the adapter is back in the marked USB port.

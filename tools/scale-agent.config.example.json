@@ -2,13 +2,10 @@
   "apiUrl": "https://mkgbaprutwznmvegpqak.supabase.co/rest/v1/rpc/api_scale_push",
   "apiKey": "sb_publishable_rQcUUEceJWPGw2mX0QE_0w_R6fbt8FG",
 
-  "_deviceKey": "Created by an admin in the tracker and shown once. This is NOT a user login - it can only write scale weights, so a key lifted off the factory laptop buys fake weights and nothing else.",
+  "_deviceKey": "The ONLY thing you must fill in. Get it from the tracker: Admin tab, 'Floor scale device key', Create. It is shown once. This is not a user login - it can only write scale weights, so a key lifted off this laptop buys fake weights and nothing else.",
   "deviceKey": "PASTE_DEVICE_KEY_HERE",
 
-  "_scales": "One entry per wired scale. 'serial' is the FTDI adapter's hardware serial - run  .\\scale-agent.ps1 -ListPorts  to see them. Pinning to the serial is what stops two scales swapping when Windows renumbers the COM ports. 'port' is only used if the serial cannot be found, and that fallback is logged.",
-  "scales": [
-    { "scale": "liner", "serial": "PASTE_ADAPTER_SERIAL", "port": "COM9", "baud": 9600 }
-  ],
+  "_scales": "Leave this out entirely and every USB-to-serial adapter with a hardware serial is picked up automatically, including ones plugged in later while the agent is running. Each one then appears in the tracker under Admin > Floor scales with a live weight, where you say which extruder it feeds. Only add a list here if auto-discovery grabs something it should not: [ { \"serial\": \"A94RUT07A\", \"port\": \"COM9\", \"baud\": 9600 } ]",
 
   "_changeLb": "Post when the weight moves at least this many pounds.",
   "changeLb": 5,
@@ -17,5 +14,8 @@
   "heartbeatSeconds": 30,
 
   "_windowSeconds": "Seconds of frames to take a median across. A single frame is too noisy - the real scale spanned 12 lb while reporting 'stable'.",
-  "windowSeconds": 3
+  "windowSeconds": 3,
+
+  "_settledSpreadLb": "If the frames in a window disagree by more than this, the window is straddling a step - a load going on, or a gaylord being changed - and the median is halfway up it. Reported as unstable rather than as a measurement.",
+  "settledSpreadLb": 10
 }
