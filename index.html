@@ -750,6 +750,9 @@ function supaRoute(action, a){
     case 'updateScaleRole':   return ['api_update_scale_role', {p_token: t, p_key: a.key, p_label: a.label, p_active: a.active}];
     case 'labelScaleFeed':    return ['api_label_scale_feed', {p_token: t, p_serial: a.serial, p_label: a.label}];
     case 'forgetScaleFeed':   return ['api_forget_scale_feed', {p_token: t, p_serial: a.serial}];
+    case 'scaleDevices':      return ['api_scale_devices', {p_token: t}];
+    case 'updateScaleDevice': return ['api_update_scale_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
+    case 'deleteScaleDevice': return ['api_delete_scale_device', {p_token: t, p_id: a.id}];
     case 'listRecipes':  return ['api_list_recipes',  {p_token: t}];
     case 'saveRecipe':   return ['api_save_recipe',   {
       p_token: t, p_id: a.id || null, p_name: a.name, p_product_code: a.productCode || '',
@@ -1707,6 +1710,7 @@ function viewAdmin(){
 function bindAdmin(){
   loadAdmin();
   loadScaleAdmin();
+  loadScaleDevices();
   /* A live weight is the whole point of this screen - it is how you tell which
      physical scale is which - so it refreshes itself. The timer is cleared on
      the way out rather than left running behind every other view. */
@@ -1786,14 +1790,8 @@ function renderAdmin(){
   '</section>' +
 
   '<section class="card">' +
-    '<h2>Floor scale device key</h2>' +
-    '<p class="muted" style="margin-top:0">For the scale agent on the factory laptop. It can only write scale weights &mdash; it is not a login. The key is shown once and never again; if it is lost, make a new one.</p>' +
-    '<div class="row">' +
-      '<div class="fld" style="flex:1;min-width:180px"><label>Name this device</label>' +
-        '<input id="scDevName" value="factory laptop" placeholder="e.g. factory laptop"></div>' +
-      '<button class="btn sm pri" id="scDevBtn" style="align-self:flex-end">Create device key</button>' +
-    '</div>' +
-    '<div id="scDevOut"></div>' +
+    '<h2>Factory computers</h2>' +
+    '<div id="scDevRoot"><p class="muted">Loading&hellip;</p></div>' +
   '</section>' +
 
   '<section class="card">' +
@@ -1852,26 +1850,6 @@ function renderAdmin(){
 }
 
 function bindAdminControls(root){
-  // Guarded like the other optional controls: a missing element here would throw and
-  // take every binding after it with it, disabling the whole admin panel.
-  if (E('scDevBtn')) E('scDevBtn').addEventListener('click', function(){
-    var b = E('scDevBtn');
-    b.disabled = true; b.textContent = 'Creating…';
-    apiPost('createScaleDevice', {name: (E('scDevName') || {}).value || ''}).then(function(res){
-      b.disabled = false; b.textContent = 'Create device key';
-      // Rendered rather than alerted, because it has to be copied into a config file
-      // on another machine and an alert box cannot be copied from reliably.
-      E('scDevOut').innerHTML =
-        '<p class="flag" style="margin-bottom:4px">Copy this now &mdash; it will not be shown again.</p>' +
-        '<input readonly id="scDevKey" value="'+esc(res.key)+'" style="width:100%;font-family:monospace">' +
-        '<p class="muted" style="font-size:10.5px">Paste it into <code>scale-agent.config.json</code> as <code>deviceKey</code> on the factory laptop.</p>';
-      var f = E('scDevKey'); if (f) { f.focus(); f.select(); }
-    }).catch(function(err){
-      b.disabled = false; b.textContent = 'Create device key';
-      if (!err.sessionExpired) toast(err.message, true);
-    });
-  });
-
   E('backupNowBtn').addEventListener('click', function(){
     var b = E('backupNowBtn'); b.disabled = true; b.textContent = 'Backing up…';
     apiPost('backupNow', {}).then(function(res){
@@ -2222,6 +2200,101 @@ function scaleWeightCell(s){
   return '<b>' + esc(String(s.Lb)) + ' lb</b>' +
     (s.Stale ? ' <span class="suspect">stale</span>' : '') +
     (!s.Stable && !s.Stale ? ' <span class="muted">moving</span>' : '');
+}
+
+/* One row per factory computer, with its key kept readable.
+ *
+ * The key is deliberately retrievable rather than shown once and hashed away:
+ * setting the same machine up again, or adding a second, should not force a
+ * reissue that silently kills the first. It is an acceptable trade only because
+ * this key can do exactly one thing — write scale weights. It cannot read a
+ * reading, change a work order, or sign in.
+ */
+function renderScaleDevices(){
+  var root = E('scDevRoot');
+  if (!root) return;
+  var devs = (STATE.scaleDevices && STATE.scaleDevices.devices) || null;
+  if (!devs) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
+
+  var rows = devs.length ? devs.map(function(d){
+    var seen = d.LastSeen ? fmtTime(d.LastSeen) : '<span class="suspect">never</span>';
+    var key = d.Key
+      ? '<input readonly value="'+esc(d.Key)+'" style="width:100%;font-family:monospace;font-size:10px" ' +
+          'onclick="this.select()">'
+      // Devices created before keys were kept have nothing to show. Say which,
+      // rather than leaving an empty box that reads as a fault.
+      : '<span class="muted">made before keys were kept &mdash; replace it to get one</span>';
+    return '<tr>' +
+      '<td class="l"><input data-dev-name="'+esc(d.Id)+'" value="'+esc(d.Name)+'" style="width:100%"></td>' +
+      '<td class="l">'+key+'</td>' +
+      '<td class="l">'+seen+'</td>' +
+      '<td class="l">'+(d.Adapters ? esc(String(d.Serials||'')) : '<span class="muted">none yet</span>')+'</td>' +
+      '<td>'+(d.Active ? '<span class="ok">Active</span>' : '<span class="muted">Disabled</span>')+'</td>' +
+      '<td>' +
+        '<button class="btn sm" data-dev-active="'+esc(d.Id)+'" data-to="'+(d.Active?'0':'1')+'">'+(d.Active?'Disable':'Enable')+'</button> ' +
+        '<button class="btn sm danger" data-dev-del="'+esc(d.Id)+'">Delete</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="6" class="muted">No factory computer set up yet.</td></tr>';
+
+  root.innerHTML =
+    '<p class="muted" style="margin-top:0">Each row is a computer running the scale agent. The key goes in its <code>scale-agent.config.json</code>. It can only write scale weights &mdash; it is not a login, so a key read off a shop-floor machine cannot reach anything else.</p>' +
+    '<table class="tbl"><thead><tr><th>Computer</th><th>Key</th><th>Last heard</th><th>Adapters seen</th><th></th><th></th></tr></thead>' +
+    '<tbody>'+rows+'</tbody></table>' +
+    '<div class="row" style="margin-top:10px">' +
+      '<div class="fld" style="flex:1;min-width:180px"><label>Add another computer</label>' +
+        '<input id="scDevName" placeholder="e.g. coverline laptop"></div>' +
+      '<button class="btn sm pri" id="scDevBtn" style="align-self:flex-end">Create</button>' +
+    '</div>';
+
+  bindScaleDevices(root);
+}
+
+function loadScaleDevices(){
+  return apiGet('scaleDevices').then(function(d){
+    STATE.scaleDevices = d;
+    renderScaleDevices();
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    var r = E('scDevRoot');
+    if (r) r.innerHTML = '<p class="flag">'+esc(err.message)+'</p>';
+  });
+}
+
+function bindScaleDevices(root){
+  var btn = E('scDevBtn');
+  if (btn) btn.addEventListener('click', function(){
+    btn.disabled = true; btn.textContent = 'Creating…';
+    apiPost('createScaleDevice', {name: (E('scDevName')||{}).value || ''})
+      .then(function(){ toast('Created.'); return loadScaleDevices(); })
+      .catch(function(err){ btn.disabled = false; btn.textContent = 'Create';
+                            if (!err.sessionExpired) toast(err.message, true); });
+  });
+
+  root.querySelectorAll('[data-dev-name]').forEach(function(inp){
+    inp.addEventListener('blur', function(){
+      apiPost('updateScaleDevice', {id: inp.getAttribute('data-dev-name'), name: inp.value, active: null})
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-dev-active]').forEach(function(b){
+    b.addEventListener('click', function(){
+      apiPost('updateScaleDevice', {id: b.getAttribute('data-dev-active'), name: null,
+                                    active: b.getAttribute('data-to') === '1'})
+        .then(loadScaleDevices)
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-dev-del]').forEach(function(b){
+    b.addEventListener('click', function(){
+      if (!confirm('Delete this computer?\n\nIts key stops working immediately and that machine will stop recording weights until it is given a new one.\n\nReadings already collected are kept — they belong to the scale, not to the laptop that relayed them.')) return;
+      apiPost('deleteScaleDevice', {id: b.getAttribute('data-dev-del')})
+        .then(function(){ toast('Deleted.'); return loadScaleDevices(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
 }
 
 function renderScaleAdmin(){
