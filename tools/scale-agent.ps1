@@ -379,10 +379,15 @@ if (@($ports.Values | Where-Object { $_ }).Count -eq 0) {
   So: say when the first weight lands, warn when a port is open but mute, and
   print a summary now and then so a healthy agent still proves it is alive.
 #>
-$lastFrameAt = @{}
+$lastFrameAt = @{}   # last frame that PARSED
+$lastByteAt  = @{}   # last byte of any kind - garbage counts
+$lastRaw     = @{}   # a sample of it, for when those two disagree
 $postCount   = @{}
 $mutedWarned = @{}
-foreach ($s in $cfg.scales) { $lastFrameAt[$s.scale] = $null; $postCount[$s.scale] = 0; $mutedWarned[$s.scale] = $false }
+foreach ($s in $cfg.scales) {
+  $lastFrameAt[$s.scale] = $null; $lastByteAt[$s.scale] = $null; $lastRaw[$s.scale] = ''
+  $postCount[$s.scale] = 0; $mutedWarned[$s.scale] = $false
+}
 $startedAt    = Get-Date
 $lastSummary  = Get-Date
 $lastReopen   = Get-Date
@@ -392,7 +397,14 @@ while ($true) {
     if ($null -eq $sp -or -not $sp.IsOpen) { continue }
     try {
       if ($sp.BytesToRead -gt 0) {
-        $buffers[$s.scale] += $sp.ReadExisting()
+        $chunk = $sp.ReadExisting()
+        if ($chunk.Length) {
+          # Bytes arriving and frames parsing are different facts. Tracking only
+          # the second made a garbled line look identical to a silent one.
+          $lastByteAt[$s.scale] = Get-Date
+          $lastRaw[$s.scale] = $chunk
+        }
+        $buffers[$s.scale] += $chunk
         # Frames are CRLF delimited. KEEP the trailing fragment - the next read
         # completes it. Parsing half a frame is how a 158 becomes a 15.
         $parts = $buffers[$s.scale] -split "`r`n"
@@ -461,10 +473,28 @@ while ($true) {
     $since = if ($lastFrameAt[$s.scale]) { $lastFrameAt[$s.scale] } else { $startedAt }
     if (((Get-Date) - $since).TotalSeconds -ge 30) {
       $mutedWarned[$s.scale] = $true
-      Write-AgentLog "Scale '$($s.scale)': port $($sp.PortName) is OPEN but no data has arrived for 30s." 'WARN'
-      Write-AgentLog "  The port is fine, the scale is not sending. On the indicator check:" 'WARN'
-      Write-AgentLog "    C18 = 4  (PC continuous sending)   C19 = 3  (9600 baud)" 'WARN'
-      Write-AgentLog "  A power cycle can revert these if they were not saved on the way out." 'WARN'
+
+      if ($lastByteAt[$s.scale]) {
+        # Bytes ARE arriving, they just do not parse. Completely different fault,
+        # and the raw text is the evidence that identifies it.
+        $raw = $lastRaw[$s.scale]
+        $hex = (($raw.ToCharArray() | Select-Object -First 24 | ForEach-Object { '{0:X2}' -f [int]$_ }) -join ' ')
+        $vis = ($raw -replace '[^\x20-\x7E]', '.')
+        if ($vis.Length -gt 60) { $vis = $vis.Substring(0, 60) }
+        Write-AgentLog "Scale '$($s.scale)': data IS arriving on $($sp.PortName) but none of it parses." 'WARN'
+        Write-AgentLog "  Expected:  ST,GS,+   123lb" 'WARN'
+        Write-AgentLog "  Got:       $vis" 'WARN'
+        Write-AgentLog "  Hex:       $hex" 'WARN'
+        Write-AgentLog "  Readable but wrong shape means the indicator is in the wrong output" 'WARN'
+        Write-AgentLog "  mode (C18 should be 4). Unreadable symbols mean the speed is wrong" 'WARN'
+        Write-AgentLog "  (C19 should be 3 for 9600). Send these lines to Claude." 'WARN'
+      } else {
+        Write-AgentLog "Scale '$($s.scale)': port $($sp.PortName) is OPEN but NOT ONE BYTE has arrived for 30s." 'WARN'
+        Write-AgentLog "  The adapter and driver are fine - the port opened. Nothing is coming" 'WARN'
+        Write-AgentLog "  down the wire at all, which points at the cable or the indicator," 'WARN'
+        Write-AgentLog "  not at the settings: a wrong C18 or C19 still produces bytes." 'WARN'
+        Write-AgentLog "  Try the adapter plugged straight into the indicator, no extension." 'WARN'
+      }
     }
   }
 
