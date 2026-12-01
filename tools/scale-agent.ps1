@@ -215,7 +215,29 @@ function Send-Samples {
 }
 
 # ----------------------------------------------------------------- install --
+function Stop-StrayAgents {
+  <#
+    A COM port opens exactly once. A leftover test window still holding it means
+    the service starts, finds the port taken and has nothing to do - which looks
+    like "the scale is broken" and is not. So clear the field before installing.
+    $PID is excluded: this very process was started from the same script.
+  #>
+  try { Stop-ScheduledTask -TaskName 'SRTP Scale Agent' -ErrorAction SilentlyContinue } catch { }
+  $stray = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -like '*scale-agent.ps1*' })
+  foreach ($p in $stray) {
+    try {
+      Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+      Write-AgentLog "Closed a leftover agent (PID $($p.ProcessId)) that was holding the port."
+    } catch {
+      Write-AgentLog "Could not close PID $($p.ProcessId): $($_.Exception.Message)" 'WARN'
+    }
+  }
+  if ($stray.Count) { Start-Sleep -Seconds 2 }   # let Windows release the handle
+}
+
 function Install-AgentTask {
+  Stop-StrayAgents
   $ps  = (Get-Command powershell.exe).Source
   $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $PSCommandPath
   $act = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $PSScriptRoot
@@ -330,12 +352,22 @@ foreach ($s in $cfg.scales) {
     Write-AgentLog "Scale '$($s.scale)' listening on $($ports[$s.scale].PortName)"
   } catch {
     $ports[$s.scale] = $null
-    Write-AgentLog "Scale '$($s.scale)': could not open its port - $($_.Exception.Message)" 'ERROR'
+    $msg = $_.Exception.Message
+    Write-AgentLog "Scale '$($s.scale)': could not open its port - $msg" 'ERROR'
+    # A serial port opens once. "Access is denied" almost always means another
+    # copy of the agent, or a capture window, still has it - which is not
+    # obvious from the wording, so say it plainly.
+    if ($msg -match 'denied') {
+      Write-AgentLog "  Something else already has that port open. Close any other agent or" 'ERROR'
+      Write-AgentLog "  capture windows, then start this again. Only one may hold a COM port." 'ERROR'
+    }
   }
 }
 if (@($ports.Values | Where-Object { $_ }).Count -eq 0) {
-  Write-AgentLog "No ports opened. Nothing to do." 'ERROR'
-  return
+  # Deliberately NOT fatal. The reconnect loop below retries every 10 seconds, so
+  # an agent that starts while something else holds the port picks it up as soon
+  # as that clears instead of dying and waiting for someone to notice.
+  Write-AgentLog "No ports opened yet - will keep retrying every 10 seconds." 'WARN'
 }
 
 $lastReopen = Get-Date
