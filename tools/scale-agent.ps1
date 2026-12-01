@@ -370,7 +370,22 @@ if (@($ports.Values | Where-Object { $_ }).Count -eq 0) {
   Write-AgentLog "No ports opened yet - will keep retrying every 10 seconds." 'WARN'
 }
 
-$lastReopen = Get-Date
+<#
+  Silence used to mean two completely different things: "everything is fine, the
+  weight has not changed" and "the port is open but the scale is not sending a
+  byte". Both looked identical in the log, which is the worst possible property
+  for the one file somebody reads when they are standing at the machine.
+
+  So: say when the first weight lands, warn when a port is open but mute, and
+  print a summary now and then so a healthy agent still proves it is alive.
+#>
+$lastFrameAt = @{}
+$postCount   = @{}
+$mutedWarned = @{}
+foreach ($s in $cfg.scales) { $lastFrameAt[$s.scale] = $null; $postCount[$s.scale] = 0; $mutedWarned[$s.scale] = $false }
+$startedAt    = Get-Date
+$lastSummary  = Get-Date
+$lastReopen   = Get-Date
 while ($true) {
   foreach ($s in $cfg.scales) {
     $sp = $ports[$s.scale]
@@ -383,7 +398,15 @@ while ($true) {
         $parts = $buffers[$s.scale] -split "`r`n"
         $buffers[$s.scale] = $parts[-1]
         for ($i = 0; $i -lt $parts.Count - 1; $i++) {
-          Add-ScaleFrame -Window $windows[$s.scale] -Parsed (Convert-ScaleFrame -Line $parts[$i]) -WindowSeconds $cfg.windowSeconds
+          $parsed = Convert-ScaleFrame -Line $parts[$i]
+          if ($parsed.Ok) {
+            if ($null -eq $lastFrameAt[$s.scale]) {
+              Write-AgentLog "Scale '$($s.scale)': first frame received - $($parts[$i].Trim())"
+            }
+            $lastFrameAt[$s.scale] = Get-Date
+            $mutedWarned[$s.scale] = $false
+          }
+          Add-ScaleFrame -Window $windows[$s.scale] -Parsed $parsed -WindowSeconds $cfg.windowSeconds
         }
       }
     } catch {
@@ -410,6 +433,12 @@ while ($true) {
     } else {
       try {
         $res = Send-Samples -Cfg $cfg -Samples $due
+        foreach ($d in $due) {
+          if ($postCount[$d.scale] -eq 0) {
+            Write-AgentLog "Scale '$($d.scale)': FIRST WEIGHT POSTED - $($d.lb) lb. It is working."
+          }
+          $postCount[$d.scale] = $postCount[$d.scale] + 1
+        }
         if ($res.rejected -and @($res.rejected).Count) {
           Write-AgentLog ("Server rejected: " + ($res.rejected | ConvertTo-Json -Compress)) 'WARN'
         }
@@ -420,6 +449,34 @@ while ($true) {
         # scale, which is the truth.
         Write-AgentLog "Post failed: $($_.Exception.Message)" 'WARN'
       }
+    }
+  }
+
+  # An open port that never says anything is the failure this agent used to
+  # report by staying quiet. Name it instead, with the thing to go and check.
+  foreach ($s in $cfg.scales) {
+    $sp = $ports[$s.scale]
+    if ($null -eq $sp -or -not $sp.IsOpen) { continue }
+    if ($mutedWarned[$s.scale]) { continue }
+    $since = if ($lastFrameAt[$s.scale]) { $lastFrameAt[$s.scale] } else { $startedAt }
+    if (((Get-Date) - $since).TotalSeconds -ge 30) {
+      $mutedWarned[$s.scale] = $true
+      Write-AgentLog "Scale '$($s.scale)': port $($sp.PortName) is OPEN but no data has arrived for 30s." 'WARN'
+      Write-AgentLog "  The port is fine, the scale is not sending. On the indicator check:" 'WARN'
+      Write-AgentLog "    C18 = 4  (PC continuous sending)   C19 = 3  (9600 baud)" 'WARN'
+      Write-AgentLog "  A power cycle can revert these if they were not saved on the way out." 'WARN'
+    }
+  }
+
+  # A healthy agent should still prove it is alive in the log, not only in the
+  # database - the log is what somebody reads when standing at the machine.
+  if (((Get-Date) - $lastSummary).TotalMinutes -ge 5) {
+    $lastSummary = Get-Date
+    foreach ($s in $cfg.scales) {
+      $age = if ($lastFrameAt[$s.scale]) { [int]((Get-Date) - $lastFrameAt[$s.scale]).TotalSeconds } else { $null }
+      $last = if ($windows[$s.scale].LastPostLb -ne $null) { "$($windows[$s.scale].LastPostLb) lb" } else { 'none' }
+      Write-AgentLog ("Scale '{0}': {1} post(s), last {2}, newest frame {3}" -f `
+        $s.scale, $postCount[$s.scale], $last, $(if ($null -eq $age) { 'never' } else { "${age}s ago" }))
     }
   }
 
