@@ -233,18 +233,47 @@ function Install-AgentTask {
 
 # -------------------------------------------------------------------- main --
 if ($ListPorts) {
-  $map = Get-SerialPortMap
-  Write-Host ""
-  Write-Host "  Adapter serial          Port" -ForegroundColor Cyan
-  Write-Host "  ---------------------   ----" -ForegroundColor Cyan
-  $found = $false
-  $map.GetEnumerator() | Where-Object { $_.Key -notlike 'PORT:*' } | Sort-Object Name | ForEach-Object {
-    Write-Host ('  {0,-21}   {1}' -f $_.Key, $_.Value); $found = $true
+  # Every COM port is listed whether or not a serial could be read off it. If the
+  # serial does not parse on some adapter, showing nothing would leave somebody
+  # standing at the machine with no way forward; the port alone still works.
+  $rows = @()
+  try {
+    Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+      Where-Object { $_.Name -match '\((COM\d+)\)' } |
+      ForEach-Object {
+        $port = $Matches[1]
+        $serial = ''
+        if ($_.DeviceID -match '\+([A-Z0-9]+)A?\\') { $serial = $Matches[1] }
+        $rows += [pscustomobject]@{ Port = $port; Serial = $serial; Name = $_.Name }
+      }
+  } catch {
+    Write-Host "  Could not read the device list: $($_.Exception.Message)" -ForegroundColor Red
   }
-  if (-not $found) { Write-Host "  (no serial adapters found)" -ForegroundColor Yellow }
+
+  Write-Host ""
+  if (-not $rows.Count) {
+    Write-Host "  No COM ports at all." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  The USB-to-serial adapter is not installed. Open Device Manager and look"
+    Write-Host "  under 'Ports (COM & LPT)'. A yellow warning triangle means the driver did"
+    Write-Host "  not install - get the FTDI VCP driver from ftdichip.com."
+    Write-Host ""
+    return
+  }
+
+  Write-Host "  Port    Adapter serial          Device" -ForegroundColor Cyan
+  Write-Host "  ------  ---------------------   ------" -ForegroundColor Cyan
+  $rows | Sort-Object Port | ForEach-Object {
+    $s = if ($_.Serial) { $_.Serial } else { '(none found)' }
+    Write-Host ('  {0,-6}  {1,-21}   {2}' -f $_.Port, $s, $_.Name)
+  }
   Write-Host ""
   Write-Host "  Put the serial in scale-agent.config.json. Pinning to the serial is what" -ForegroundColor Yellow
   Write-Host "  stops two scales swapping when Windows renumbers the COM ports." -ForegroundColor Yellow
+  Write-Host "  If no serial showed for your adapter, leave 'serial' blank and set 'port'." -ForegroundColor Yellow
+  Write-Host ""
+  Write-Host "  Not sure which port is the scale? Unplug its adapter, run this again, and" -ForegroundColor Yellow
+  Write-Host "  see which line disappeared." -ForegroundColor Yellow
   Write-Host ""
   return
 }
