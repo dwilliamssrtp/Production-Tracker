@@ -534,7 +534,12 @@ while ($true) {
     if (((Get-Date) - $since).TotalSeconds -ge 30) {
       $mutedWarned[$s.scale] = $true
 
-      if ($lastByteAt[$s.scale]) {
+      # Bytes must have arrived RECENTLY, not merely at some point since start.
+      # Testing only "has a byte ever arrived" reported a line that had gone
+      # quiet as a line full of unparseable noise, and printed a perfectly valid
+      # frame from two minutes earlier as the evidence for it.
+      $bytesRecent = $lastByteAt[$s.scale] -and ((Get-Date) - $lastByteAt[$s.scale]).TotalSeconds -lt 30
+      if ($bytesRecent) {
         # Bytes ARE arriving, they just do not parse. Completely different fault,
         # and the raw text is the evidence that identifies it.
         $raw = $lastRaw[$s.scale]
