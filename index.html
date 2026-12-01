@@ -509,6 +509,9 @@ var STATE = {
   tvPage: 0, tvPageTimer: null, tvDrillWO: null, tvDrillPipe: null, tvSection: null, tvPipeData: null,
   pdCode: null, pdSection: null, pdData: null,
   loginError: '', operatorKey: '', accounts: null, adminError: '',
+  // null means "not fetched yet", [] means "fetched, none configured" — the difference
+  // decides whether the scales card says "loading" or renders nothing at all.
+  scales: null, scaleMaterials: [], scalesLoading: false,
   rpPipe: null, rpData: null, rpIndex: null, rpLoadedAt: null, backup: null, photosExpanded: null,
   tagReturn: null, archive: null
 };
@@ -649,6 +652,9 @@ function supaSpec(body){
     if (!m) return;
     spec[k === 'brLongsEndsUp' ? 'BR_Longs' : (m[1].toUpperCase() + '_' + m[2])] = body[k];
   });
+  // Scale assignment is a nested object rather than a flat field, so it is passed through
+  // explicitly instead of being matched by the prefix rule above.
+  if (body.scales) spec.scales = body.scales;
   return spec;
 }
 
@@ -737,6 +743,8 @@ function supaRoute(action, a){
       p_liner_rpm: supaNum(a.linerRpm), p_line_speed: supaNum(a.lineSpeed),
       p_melt_temp: supaNum(a.meltTemp), p_notes: a.notes || ''}];
 
+    case 'scaleStatus':       return ['api_scale_status', {p_token: t}];
+    case 'createScaleDevice': return ['api_create_scale_device', {p_token: t, p_name: a.name}];
     case 'listRecipes':  return ['api_list_recipes',  {p_token: t}];
     case 'saveRecipe':   return ['api_save_recipe',   {
       p_token: t, p_id: a.id || null, p_name: a.name, p_product_code: a.productCode || '',
@@ -1551,8 +1559,8 @@ function render(){
   else if (STATE.view === 'reports') app.innerHTML = viewReports();
   else if (STATE.view === 'archive') app.innerHTML = viewArchive();
   else if (STATE.view === 'home') app.innerHTML = viewHome();
-  else if (STATE.view === 'controller') app.innerHTML = viewController(false);
-  else if (STATE.view === 'controllerNew') app.innerHTML = viewController(true);
+  else if (STATE.view === 'controller') { ensureScales(); app.innerHTML = viewController(false); }
+  else if (STATE.view === 'controllerNew') { ensureScales(); app.innerHTML = viewController(true); }
   else if (STATE.view === 'addPipe') app.innerHTML = viewAddPipe();
   else if (STATE.view === 'tagPrinted') app.innerHTML = viewTagPrinted();
   else if (STATE.view === 'operator') app.innerHTML = viewOperator();
@@ -1749,6 +1757,21 @@ function renderAdmin(){
   }).join('');
 
   root.innerHTML = '' +
+  /* The factory laptop authenticates with a device key, not a user login. That machine
+   * sits unattended next to a USB port anyone can reach, so the worst a lifted key buys
+   * is fake weights — it cannot read or write anything else in the tracker. Only the
+   * hash is stored, so a lost key is reissued rather than recovered. */
+  '<section class="card">' +
+    '<h2>Floor scale device key</h2>' +
+    '<p class="muted" style="margin-top:0">For the scale agent on the factory laptop. It can only write scale weights &mdash; it is not a login. The key is shown once and never again; if it is lost, make a new one.</p>' +
+    '<div class="row">' +
+      '<div class="fld" style="flex:1;min-width:180px"><label>Name this device</label>' +
+        '<input id="scDevName" value="factory laptop" placeholder="e.g. factory laptop"></div>' +
+      '<button class="btn sm pri" id="scDevBtn" style="align-self:flex-end">Create device key</button>' +
+    '</div>' +
+    '<div id="scDevOut"></div>' +
+  '</section>' +
+
   '<section class="card">' +
     '<h2>Operator QR key</h2>' +
     '<p class="muted" style="margin-top:0">Every reel tag you print carries this key, and scanning a tag is what signs an operator in. ' +
@@ -1805,6 +1828,26 @@ function renderAdmin(){
 }
 
 function bindAdminControls(root){
+  // Guarded like the other optional controls: a missing element here would throw and
+  // take every binding after it with it, disabling the whole admin panel.
+  if (E('scDevBtn')) E('scDevBtn').addEventListener('click', function(){
+    var b = E('scDevBtn');
+    b.disabled = true; b.textContent = 'Creating…';
+    apiPost('createScaleDevice', {name: (E('scDevName') || {}).value || ''}).then(function(res){
+      b.disabled = false; b.textContent = 'Create device key';
+      // Rendered rather than alerted, because it has to be copied into a config file
+      // on another machine and an alert box cannot be copied from reliably.
+      E('scDevOut').innerHTML =
+        '<p class="flag" style="margin-bottom:4px">Copy this now &mdash; it will not be shown again.</p>' +
+        '<input readonly id="scDevKey" value="'+esc(res.key)+'" style="width:100%;font-family:monospace">' +
+        '<p class="muted" style="font-size:10.5px">Paste it into <code>scale-agent.config.json</code> as <code>deviceKey</code> on the factory laptop.</p>';
+      var f = E('scDevKey'); if (f) { f.focus(); f.select(); }
+    }).catch(function(err){
+      b.disabled = false; b.textContent = 'Create device key';
+      if (!err.sessionExpired) toast(err.message, true);
+    });
+  });
+
   E('backupNowBtn').addEventListener('click', function(){
     var b = E('backupNowBtn'); b.disabled = true; b.textContent = 'Backing up…';
     apiPost('backupNow', {}).then(function(res){
@@ -2060,7 +2103,87 @@ function lookupCode(code){
 /* ============================= CONTROLLER (work order) ============================= */
 // Extruder sizes are physically fixed on the machine, not a per-work-order recipe value —
 // hardcoded here (not stored/editable) rather than asked for on every work order.
-var BASELINE_EXTRUDER_SIZE = { backer: '3.5"', bond: '1.25"', liner: '2"' };
+// Corrected 2026-12-01 from the floor: backer is 3", not 3.5". Liner stays 2" — the
+// "2.5 inch" it gets called on the floor is the machine's nickname, not this number.
+var BASELINE_EXTRUDER_SIZE = { backer: '3"', bond: '1.25"', liner: '2"' };
+
+/* ===================== FLOOR SCALES =====================
+ *
+ * Each Baseline extruder feeds off a floor scale. When an operator logs an OD with a
+ * footage marker, the server stamps the current weight of every scale this work order
+ * uses onto that reading, which gives weight against position for free — nobody presses
+ * anything. lb/ft is then an independent check on wall thickness: it moves when the OD
+ * doesn't, so a drifting extruder shows up there first.
+ *
+ * Not every job runs every extruder, so a scale is switched on per work order and carries
+ * the material it is feeding. A scale left off produces no column anywhere.
+ */
+function ensureScales(){
+  if (STATE.scales !== null || STATE.scalesLoading) return;
+  STATE.scalesLoading = true;
+  apiGet('scaleStatus', {}).then(function(d){
+    STATE.scales = (d && d.scales) || [];
+    STATE.scaleMaterials = (d && d.materials) || [];
+    STATE.scalesLoading = false;
+    render();
+  }).catch(function(){
+    // A scale outage must not block editing a work order. Render without the card and
+    // leave whatever is already saved in the spec untouched.
+    STATE.scales = []; STATE.scalesLoading = false; render();
+  });
+}
+
+/* _wo_json merges spec at the top level, so spec.scales arrives as wo.scales. The
+ * lowercase key is deliberate: every built-in field is Capitalised, so it cannot collide. */
+function scaleCfg(wo, key){
+  var all = (wo && wo.scales) || {};
+  return all[key] || {};
+}
+
+function scalesFieldsHtml(section, wo){
+  if (STATE.scales === null) return '<p class="muted">Loading scales&hellip;</p>';
+  var mine = STATE.scales.filter(function(s){ return s.Active && s.Section === section; });
+  if (!mine.length) return '';
+
+  var dl = '<datalist id="dl_scaleMat">' +
+    (STATE.scaleMaterials || []).map(function(m){ return '<option value="'+esc(m)+'">'; }).join('') +
+    '</datalist>';
+
+  return '<div class="fld" style="margin-top:14px"><label>Floor scales — tick the ones this job runs</label></div>' +
+    '<p class="muted" style="margin:0 0 6px">The weight of each ticked scale is recorded automatically every time an OD is logged. Untick a scale and it disappears from the operator view and the report.</p>' +
+    dl +
+    mine.map(function(s){
+      var c = scaleCfg(wo, s.Key);
+      var on = !!c.on;
+      var live = (s.Lb === null || s.Lb === undefined || s.Stale)
+        ? '<span class="muted">no reading</span>'
+        : '<span class="muted">now ' + esc(String(s.Lb)) + ' lb</span>';
+      return '<div class="row" style="align-items:flex-end;gap:10px;margin-bottom:6px">' +
+        '<label style="display:flex;align-items:center;gap:6px;white-space:nowrap">' +
+          '<input type="checkbox" id="f_scale_'+s.Key+'_on"'+(on?' checked':'')+'> ' + esc(s.Label) +
+        '</label>' +
+        '<div class="fld" style="flex:1;min-width:160px"><label>Material</label>' +
+          '<input id="f_scale_'+s.Key+'_material" list="dl_scaleMat" value="'+esc(c.material||'')+'" placeholder="e.g. HDPE 4710"></div>' +
+        '<div class="fld" style="width:140px"><label>Lot (optional)</label>' +
+          '<input id="f_scale_'+s.Key+'_lot" value="'+esc(c.lot||'')+'"></div>' +
+        '<div style="padding-bottom:8px">'+live+'</div>' +
+      '</div>';
+    }).join('');
+}
+
+function collectScalesForm(){
+  var out = {};
+  (STATE.scales || []).forEach(function(s){
+    var on = E('f_scale_'+s.Key+'_on');
+    if (!on) return;                      // not rendered for this section
+    out[s.Key] = {
+      on:       !!on.checked,
+      material: (E('f_scale_'+s.Key+'_material') || {}).value || '',
+      lot:      (E('f_scale_'+s.Key+'_lot') || {}).value || ''
+    };
+  });
+  return out;
+}
 
 function processFieldsHtml(p, wo, withMaterial){
   var P = p.toUpperCase();
@@ -2184,6 +2307,7 @@ function viewController(isNew){
     processFieldsHtml('bl', wo, true) +
     coExtruderFieldsHtml('blBond', 'Co/Bonding Extruder', BASELINE_EXTRUDER_SIZE.bond, wo, false) +
     coExtruderFieldsHtml('blLiner', 'Co/Inner Liner Extruder', BASELINE_EXTRUDER_SIZE.liner, wo, true) +
+    scalesFieldsHtml('Baseline', wo) +
     '<div class="fld" style="margin-top:8px"><label>Recipe / MDS reference notes</label><textarea id="f_blNotes">'+v('BL_Notes')+'</textarea></div>' +
   '</section>' +
 
@@ -2213,6 +2337,7 @@ function viewController(isNew){
       '<div class="fld"><label>Line speed (ft/min)</label><input id="f_cvLineSpeed" type="number" step="0.1" value="'+v('CV_LineSpeed')+'"></div>' +
     '</div>' +
     processFieldsHtml('cv', wo) +
+    scalesFieldsHtml('Coverline', wo) +
     '<div class="fld" style="margin-top:8px"><label>Recipe / MDS reference notes</label><textarea id="f_cvNotes">'+v('CV_Notes')+'</textarea></div>' +
   '</section>' +
 
@@ -2258,6 +2383,7 @@ function collectControllerForm(isNew){
   collectProcessFields('cv', body);
   collectCoExtruderFields('blBond', body);
   collectCoExtruderFields('blLiner', body);
+  body.scales = collectScalesForm();
   if (isNew){ body.code = E('f_code').value.trim(); body.createdBy = E('f_createdBy').value.trim(); }
   return body;
 }
@@ -2292,6 +2418,10 @@ function recipeSpecFromForm(){
     var sk = fieldToSpecKey(k);
     if (sk) spec[sk] = body[k];
   });
+  /* Which extruders a pipe runs, and on what material, is part of the pipe design rather
+     than of this particular job — a repeat of the same pipe runs the same extruders. So it
+     travels with the recipe, and a CGH recipe arrives already knowing it is liner-only. */
+  if (body.scales) spec.scales = body.scales;
   return spec;
 }
 
@@ -2306,9 +2436,24 @@ function applyRecipeToForm(spec){
     el.value = spec[sk];
     applied++;
   });
+  // Scales are a nested object, not a flat field, so they are applied by hand. A recipe
+  // saved before scales existed simply has no key here and the form is left alone.
+  if (spec.scales && typeof spec.scales === 'object'){
+    Object.keys(spec.scales).forEach(function(key){
+      var c = spec.scales[key] || {};
+      var on = E('f_scale_'+key+'_on');
+      if (!on) return;      // that scale is not installed, or not in this section
+      on.checked = !!c.on;
+      var mat = E('f_scale_'+key+'_material'); if (mat) mat.value = c.material || '';
+      var lot = E('f_scale_'+key+'_lot');      if (lot) lot.value = c.lot || '';
+      applied++;
+    });
+  }
+
   // A recipe saved by an older build can hold keys this form no longer has. Say so rather
   // than loading most of it and leaving the operator to notice the gap on the floor.
   Object.keys(spec).forEach(function(sk){
+    if (sk === 'scales') return;
     var hit = Object.keys(body).some(function(k){ return fieldToSpecKey(k) === sk; });
     if (!hit && spec[sk] !== '') missing.push(sk);
   });
@@ -5582,6 +5727,94 @@ function rpMeasureBlockHtml(series, label, tt, problems){
     odChartSvg(series, tt, problems || []);
 }
 
+/* ===================== SCALE WEIGHT vs FOOTAGE =====================
+ *
+ * Every OD reading carries the weight each scale held at that moment, so consecutive
+ * readings give consumption over a known length of pipe. lb/ft is the useful number: it
+ * is an independent check on wall thickness, and it moves when the OD does not.
+ *
+ * Two intervals must never be reported as consumption:
+ *   - weight went UP. A gaylord was changed mid-run. Subtracting gives a negative, and
+ *     naively taking the absolute value would invent an enormous lb/ft.
+ *   - either end has no weight. The agent was dead or the reading was too old, and the
+ *     stamp recorded nothing rather than a stale number.
+ * Both are shown as their own row rather than dropped, so a gap in the lb/ft column has a
+ * visible reason instead of looking like missing data.
+ */
+function rpScaleWeightsHtml(series, wo){
+  var withF = series.filter(function(r){
+    return r.Footage !== null && r.Footage !== undefined && r.Footage !== '' &&
+           r.ScaleWeights && Object.keys(r.ScaleWeights).length;
+  });
+  if (withF.length < 1) return '';
+
+  // Which scales actually appear, in the order the stamp listed them.
+  var keys = [];
+  withF.forEach(function(r){
+    Object.keys(r.ScaleWeights).forEach(function(k){ if (keys.indexOf(k) < 0) keys.push(k); });
+  });
+  if (!keys.length) return '';
+
+  var html = '<h3 style="margin-top:16px">Material consumption by footage</h3>';
+
+  keys.forEach(function(k){
+    var label = '', material = '';
+    withF.forEach(function(r){
+      var w = r.ScaleWeights[k];
+      if (w){ label = w.label || label; material = w.material || material; }
+    });
+
+    var rows = '', prevLb = null, prevFt = null;
+    var totalLb = 0, totalFt = 0, loads = 0;
+
+    withF.forEach(function(r){
+      var w   = r.ScaleWeights[k] || {};
+      var lb  = (w.lb === null || w.lb === undefined) ? null : Number(w.lb);
+      var ft  = Number(r.Footage);
+      var dLb = '', dFt = '', rate = '', note = '';
+
+      if (lb === null){
+        note = '<span class="suspect">no weight' + (w.age_s ? ' (' + w.age_s + 's old)' : '') + '</span>';
+      } else if (prevLb !== null && prevFt !== null){
+        var diffLb = prevLb - lb, diffFt = ft - prevFt;
+        if (diffLb < 0){
+          loads++;
+          note = '<span class="muted">new load &mdash; +' + round4(-diffLb) + ' lb</span>';
+        } else if (diffFt > 0){
+          dLb = round4(diffLb); dFt = round4(diffFt);
+          rate = round4(diffLb / diffFt);
+          totalLb += diffLb; totalFt += diffFt;
+        } else {
+          note = '<span class="muted">no footage gained</span>';
+        }
+      }
+
+      rows += '<tr><td>' + esc(fmtTime(r.Timestamp)) + '</td><td>' + round4(ft) + '</td><td>' +
+        (lb === null ? '&mdash;' : round4(lb)) + '</td><td>' + (dLb === '' ? '' : dLb) + '</td><td>' +
+        (dFt === '' ? '' : dFt) + '</td><td><b>' + (rate === '' ? '' : rate) + '</b></td><td>' + note + '</td></tr>';
+
+      if (lb !== null){ prevLb = lb; prevFt = ft; }
+    });
+
+    html += '<div class="muted" style="margin:10px 0 4px">' + esc(label || k) +
+      (material ? ' &middot; ' + esc(material) : '') +
+      (loads ? ' &middot; ' + loads + ' gaylord change' + (loads === 1 ? '' : 's') : '') + '</div>';
+
+    if (totalFt > 0){
+      html += '<div class="kpis">' +
+        '<div class="kpi"><b>Consumed</b><span>' + round4(totalLb) + ' lb</span></div>' +
+        '<div class="kpi"><b>Over</b><span>' + round4(totalFt) + ' ft</span></div>' +
+        '<div class="kpi"><b>Average</b><span>' + round4(totalLb / totalFt) + ' lb/ft</span></div></div>';
+    }
+
+    html += '<table class="tbl"><thead><tr><th>Time</th><th>Footage (ft)</th><th>Weight (lb)</th>' +
+      '<th>Used (lb)</th><th>Length (ft)</th><th>lb/ft</th><th></th></tr></thead><tbody>' +
+      rows + '</tbody></table>';
+  });
+
+  return html;
+}
+
 function rpSectionDetailHtml(data, sec){
   var wo = data.workOrder;
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
@@ -5643,6 +5876,7 @@ function rpSectionDetailHtml(data, sec){
         (checks.length ? checksTableHtml(checks) + rpThicknessPointsHtml(sec, checks)
                        : '<p class="muted">No thickness checks recorded.</p>')
       : '') +
+    rpScaleWeightsHtml(series, wo) +
     (material.length ? '<h3 style="margin-top:14px">Material usage</h3>' + materialSummaryHtml(material) + materialTableHtml(material) : '') +
     '<h3 style="margin-top:14px">Notes</h3>' + rpNotesHtml(data.notes || [], sec) +
     rpProblemsHtml(data.problemReports || [], sec) +

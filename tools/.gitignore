@@ -1,0 +1,4 @@
+# The filled-in config holds the device key. Only the example belongs in the repo.
+scale-agent.config.json
+scale-agent.log
+scale-agent.log.1

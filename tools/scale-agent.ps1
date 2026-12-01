@@ -1,0 +1,383 @@
+<#
+  SRTP scale agent.
+
+  Reads the floor scales over serial and posts their weight to the production
+  tracker. Runs as a scheduled task at boot on the factory laptop. Nothing is
+  installed: SerialPort and Invoke-RestMethod are built into Windows.
+
+  THE AGENT IS DELIBERATELY DUMB. It reads, parses, takes a median and posts.
+  Gaylord segmentation, lb/ft and every other derived number happen in the
+  backend, because this is the half nobody can debug without walking out to the
+  machine. Logic put here is logic that needs a trip to change.
+
+  Usage:
+    .\scale-agent.ps1                     run against scale-agent.config.json
+    .\scale-agent.ps1 -ListPorts          show COM ports and their FTDI serials
+    .\scale-agent.ps1 -DryRun             print what it would post, post nothing
+    .\scale-agent.ps1 -Replay cap.txt -ReplayScale liner -DryRun
+                                          replay a capture, no hardware needed
+    .\scale-agent.ps1 -Install            register the scheduled task
+#>
+
+param(
+  [string]$Config      = (Join-Path $PSScriptRoot 'scale-agent.config.json'),
+  [string]$Replay,
+  [string]$ReplayScale = 'liner',
+  # The LP7510A streams about 12.5 frames a second. A replay has to advance a
+  # simulated clock at that rate: fed as fast as the disk allows, every frame
+  # would land inside one window and the median would be taken across the whole
+  # run instead of across three seconds of it.
+  [double]$ReplayHz    = 12.5,
+  [switch]$DryRun,
+  [switch]$Once,
+  [switch]$Install,
+  [switch]$ListPorts
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scale-parse.ps1')   # Convert-ScaleFrame
+
+# Every time-dependent decision goes through this, so a replay can drive the
+# agent off a simulated clock. Live, it is just Get-Date.
+$script:SimNow = $null
+function Get-Now { if ($script:SimNow) { return $script:SimNow } else { return Get-Date } }
+
+# --------------------------------------------------------------------- log --
+# A local log is the only way to find out why the agent stopped, because that
+# machine is not reachable from anywhere else.
+$script:LogPath = Join-Path $PSScriptRoot 'scale-agent.log'
+function Write-AgentLog {
+  param([string]$Message, [string]$Level = 'INFO')
+  $line = '{0}  {1,-5}  {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  $colour = switch ($Level) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } default { 'Gray' } }
+  Write-Host $line -ForegroundColor $colour
+  try {
+    Add-Content -Path $script:LogPath -Value $line -Encoding UTF8
+    # Keep the log bounded on a machine nobody tidies.
+    if ((Get-Item $script:LogPath).Length -gt 5MB) {
+      Move-Item $script:LogPath ($script:LogPath + '.1') -Force
+    }
+  } catch { }
+}
+
+# ------------------------------------------------------------------ config --
+function Read-AgentConfig {
+  param([string]$Path)
+  if (-not (Test-Path $Path)) {
+    throw "No config at $Path. Copy scale-agent.config.example.json to scale-agent.config.json and fill it in."
+  }
+  $c = Get-Content $Path -Raw | ConvertFrom-Json
+  foreach ($req in 'apiUrl', 'apiKey', 'deviceKey', 'scales') {
+    if (-not $c.$req) { throw "Config is missing '$req'." }
+  }
+  if (-not $c.changeLb)         { $c | Add-Member changeLb 5 -Force }
+  if (-not $c.heartbeatSeconds) { $c | Add-Member heartbeatSeconds 30 -Force }
+  if (-not $c.windowSeconds)    { $c | Add-Member windowSeconds 3 -Force }
+  if (-not $c.settledSpreadLb)  { $c | Add-Member settledSpreadLb 10 -Force }
+  return $c
+}
+
+# ------------------------------------------------------------------- ports --
+# COM numbers are not stable. Windows can renumber adapters after a reboot, and
+# with three scales on one laptop that silently attributes the backer's weight
+# to the liner - every number still plausible, every number wrong. FTDI chips
+# carry a unique serial, so the config pins a scale to a SERIAL and the port is
+# looked up fresh each time.
+function Get-SerialPortMap {
+  $map = @{}
+  try {
+    Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+      Where-Object { $_.Name -match '\((COM\d+)\)' } |
+      ForEach-Object {
+        $port = $Matches[1]
+        # FTDIBUS\VID_0403+PID_6001+A50285BIA\0000  ->  A50285BIA
+        if ($_.DeviceID -match '\+([A-Z0-9]+)A?\\') { $map[$Matches[1]] = $port }
+        $map[('PORT:' + $port)] = $port
+      }
+  } catch {
+    Write-AgentLog "Could not read the device list: $($_.Exception.Message)" 'WARN'
+  }
+  return $map
+}
+
+function Get-ScaleBaud {
+  param($ScaleCfg)
+  if ($ScaleCfg.baud) { return [int]$ScaleCfg.baud }
+  return 9600
+}
+
+function Resolve-ScalePort {
+  param($ScaleCfg, $PortMap)
+  if ($ScaleCfg.serial -and $PortMap.ContainsKey($ScaleCfg.serial)) {
+    return $PortMap[$ScaleCfg.serial]
+  }
+  if ($ScaleCfg.serial) {
+    # Falling back to a fixed COM number is allowed, but it is exactly the
+    # configuration that can silently swap two scales, so say so every time.
+    Write-AgentLog "Scale '$($ScaleCfg.scale)': adapter serial $($ScaleCfg.serial) not found, falling back to $($ScaleCfg.port)" 'WARN'
+  }
+  return $ScaleCfg.port
+}
+
+function Open-ScalePort {
+  param($ScaleCfg, $PortMap)
+  $p = Resolve-ScalePort -ScaleCfg $ScaleCfg -PortMap $PortMap
+  $sp = New-Object System.IO.Ports.SerialPort $p, (Get-ScaleBaud $ScaleCfg), 'None', 8, 'One'
+  $sp.ReadTimeout = 500
+  # Some adapters hold the line low until these are asserted, and you get silence.
+  $sp.DtrEnable = $true
+  $sp.RtsEnable = $true
+  $sp.Open()
+  return $sp
+}
+
+# ------------------------------------------------------------------ window --
+# Frames are kept for a few seconds and reduced to a MEDIAN, not taken one at a
+# time. A 'stable' frame only means "not in motion" - on the real scale the
+# stable readings still spanned 12 lb with a load settling on it.
+function New-ScaleWindow {
+  @{ Frames = New-Object System.Collections.ArrayList; LastPostLb = $null; LastPostAt = $null }
+}
+
+function Add-ScaleFrame {
+  param($Window, $Parsed, [double]$WindowSeconds)
+  if (-not $Parsed.Ok -or $null -eq $Parsed.Value) { return }
+  $null = $Window.Frames.Add([pscustomobject]@{
+    At = Get-Now; Lb = [double]$Parsed.Value; Stable = $Parsed.Stable; Net = $Parsed.Net
+  })
+  $cut = (Get-Now).AddSeconds(-$WindowSeconds)
+  while ($Window.Frames.Count -gt 0 -and $Window.Frames[0].At -lt $cut) { $Window.Frames.RemoveAt(0) }
+}
+
+function Get-WindowReading {
+  param($Window, [double]$SettledSpreadLb = 10)
+  if ($Window.Frames.Count -eq 0) { return $null }
+  # Prefer settled frames; fall back to all of them so a scale in constant
+  # motion still reports rather than looking dead.
+  $use = @($Window.Frames | Where-Object { $_.Stable })
+  $stable = $true
+  if ($use.Count -eq 0) { $use = @($Window.Frames); $stable = $false }
+
+  $vals = @($use | ForEach-Object { $_.Lb } | Sort-Object)
+  if ($vals.Count % 2) {
+    $median = $vals[[int][math]::Floor($vals.Count / 2)]
+  } else {
+    $median = ($vals[$vals.Count / 2 - 1] + $vals[$vals.Count / 2]) / 2
+  }
+
+  $spread = [math]::Round([double]($vals[-1] - $vals[0]), 2)
+
+  # A window can be full of frames that each said ST and still not be a settled
+  # weight: while a load goes on or comes off, or a gaylord is swapped, the window
+  # straddles the step and the median lands halfway up it, measuring nothing. The
+  # frames disagreeing by more than a settled scale ever should is the tell, so
+  # the reading is posted but marked unstable rather than passed off as fact.
+  if ($spread -gt $SettledSpreadLb) { $stable = $false }
+
+  [pscustomobject]@{
+    Lb     = [math]::Round([double]$median, 2)
+    Stable = $stable
+    Net    = [bool](@($use | Where-Object { $_.Net }).Count)
+    Spread = $spread
+    N      = $vals.Count
+  }
+}
+
+function Test-ShouldPost {
+  param($Window, $Reading, $Cfg)
+  if ($null -eq $Reading) { return $false }
+  if ($null -eq $Window.LastPostAt) { return $true }
+  if ([math]::Abs($Reading.Lb - $Window.LastPostLb) -ge [double]$Cfg.changeLb) { return $true }
+  # The heartbeat is not decoration: it is the only thing that tells a scale
+  # sitting at a steady weight apart from an agent that has died.
+  if (((Get-Now) - $Window.LastPostAt).TotalSeconds -ge [double]$Cfg.heartbeatSeconds) { return $true }
+  return $false
+}
+
+function New-Sample {
+  param([string]$Scale, $Reading)
+  @{ scale = $Scale; lb = $Reading.Lb; stable = $Reading.Stable; net = $Reading.Net
+     spread = $Reading.Spread; n = $Reading.N
+     at = (Get-Now).ToUniversalTime().ToString('o') }
+}
+
+# -------------------------------------------------------------------- post --
+function Send-Samples {
+  param($Cfg, $Samples)
+  if ($Samples.Count -eq 0) { return $null }
+  $body = @{ p_device_key = $Cfg.deviceKey; p_samples = $Samples } | ConvertTo-Json -Depth 6 -Compress
+  $headers = @{
+    'apikey'        = $Cfg.apiKey
+    'Authorization' = 'Bearer ' + $Cfg.apiKey
+    'Content-Type'  = 'application/json'
+  }
+  return Invoke-RestMethod -Method Post -Uri $Cfg.apiUrl -Headers $headers -Body $body -TimeoutSec 20
+}
+
+# ----------------------------------------------------------------- install --
+function Install-AgentTask {
+  $ps  = (Get-Command powershell.exe).Source
+  $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $PSCommandPath
+  $act = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $PSScriptRoot
+  $trg = New-ScheduledTaskTrigger -AtStartup
+  # RestartCount matters: a USB hiccup or a reboot of the indicator must not
+  # leave the agent dead until somebody notices weeks of missing weights.
+  $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+           -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+           -ExecutionTimeLimit ([TimeSpan]::Zero)
+  Register-ScheduledTask -TaskName 'SRTP Scale Agent' -Action $act -Trigger $trg -Settings $set `
+    -RunLevel Highest -User 'SYSTEM' -Force | Out-Null
+  Write-AgentLog "Scheduled task 'SRTP Scale Agent' registered - runs at startup as SYSTEM."
+  Write-AgentLog "Start it now with:  Start-ScheduledTask -TaskName 'SRTP Scale Agent'"
+}
+
+# -------------------------------------------------------------------- main --
+if ($ListPorts) {
+  $map = Get-SerialPortMap
+  Write-Host ""
+  Write-Host "  Adapter serial          Port" -ForegroundColor Cyan
+  Write-Host "  ---------------------   ----" -ForegroundColor Cyan
+  $found = $false
+  $map.GetEnumerator() | Where-Object { $_.Key -notlike 'PORT:*' } | Sort-Object Name | ForEach-Object {
+    Write-Host ('  {0,-21}   {1}' -f $_.Key, $_.Value); $found = $true
+  }
+  if (-not $found) { Write-Host "  (no serial adapters found)" -ForegroundColor Yellow }
+  Write-Host ""
+  Write-Host "  Put the serial in scale-agent.config.json. Pinning to the serial is what" -ForegroundColor Yellow
+  Write-Host "  stops two scales swapping when Windows renumbers the COM ports." -ForegroundColor Yellow
+  Write-Host ""
+  return
+}
+
+if ($Install) { Install-AgentTask; return }
+
+$cfg = Read-AgentConfig -Path $Config
+$dry = if ($DryRun) { ', DRY RUN' } else { '' }
+Write-AgentLog "Starting. $(@($cfg.scales).Count) scale(s), change >= $($cfg.changeLb) lb, heartbeat $($cfg.heartbeatSeconds)s$dry"
+
+$windows = @{}
+$ports   = @{}
+$buffers = @{}
+
+if ($Replay) {
+  # Replaying a capture exercises the whole pipeline - parse, window, median,
+  # change detection, post - with no hardware and no trip to the floor.
+  if (-not (Test-Path $Replay)) { throw "No such capture: $Replay" }
+  $windows[$ReplayScale] = New-ScaleWindow
+  $lines = Get-Content $Replay
+  $step  = [TimeSpan]::FromSeconds(1.0 / $ReplayHz)
+  $script:SimNow = Get-Date
+  $t0 = $script:SimNow
+  Write-AgentLog ("Replaying {0} frames from {1} as scale '{2}' at {3} Hz ({4:N0}s of line time)" -f `
+    $lines.Count, (Split-Path $Replay -Leaf), $ReplayScale, $ReplayHz, ($lines.Count / $ReplayHz))
+  $posts = 0
+  foreach ($line in $lines) {
+    $script:SimNow = $script:SimNow.Add($step)
+    Add-ScaleFrame -Window $windows[$ReplayScale] -Parsed (Convert-ScaleFrame -Line $line) -WindowSeconds $cfg.windowSeconds
+    $r = Get-WindowReading -Window $windows[$ReplayScale] -SettledSpreadLb $cfg.settledSpreadLb
+    if (Test-ShouldPost -Window $windows[$ReplayScale] -Reading $r -Cfg $cfg) {
+      $sample = New-Sample -Scale $ReplayScale -Reading $r
+      if ($DryRun) {
+        Write-AgentLog ("POST (dry) t+{0,5:N1}s  {1} = {2} lb  stable={3} spread={4} n={5}" -f `
+          ($script:SimNow - $t0).TotalSeconds, $ReplayScale, $r.Lb, $r.Stable, $r.Spread, $r.N)
+      } else {
+        $null = Send-Samples -Cfg $cfg -Samples @($sample)
+      }
+      $windows[$ReplayScale].LastPostLb = $r.Lb
+      $windows[$ReplayScale].LastPostAt = Get-Now
+      $posts++
+    }
+  }
+  Write-AgentLog "Replay done: $($lines.Count) frames in, $posts post(s) out."
+  return
+}
+
+$portMap = Get-SerialPortMap
+foreach ($s in $cfg.scales) {
+  $windows[$s.scale] = New-ScaleWindow
+  $buffers[$s.scale] = ''
+  try {
+    $ports[$s.scale] = Open-ScalePort -ScaleCfg $s -PortMap $portMap
+    Write-AgentLog "Scale '$($s.scale)' listening on $($ports[$s.scale].PortName)"
+  } catch {
+    $ports[$s.scale] = $null
+    Write-AgentLog "Scale '$($s.scale)': could not open its port - $($_.Exception.Message)" 'ERROR'
+  }
+}
+if (@($ports.Values | Where-Object { $_ }).Count -eq 0) {
+  Write-AgentLog "No ports opened. Nothing to do." 'ERROR'
+  return
+}
+
+$lastReopen = Get-Date
+while ($true) {
+  foreach ($s in $cfg.scales) {
+    $sp = $ports[$s.scale]
+    if ($null -eq $sp -or -not $sp.IsOpen) { continue }
+    try {
+      if ($sp.BytesToRead -gt 0) {
+        $buffers[$s.scale] += $sp.ReadExisting()
+        # Frames are CRLF delimited. KEEP the trailing fragment - the next read
+        # completes it. Parsing half a frame is how a 158 becomes a 15.
+        $parts = $buffers[$s.scale] -split "`r`n"
+        $buffers[$s.scale] = $parts[-1]
+        for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+          Add-ScaleFrame -Window $windows[$s.scale] -Parsed (Convert-ScaleFrame -Line $parts[$i]) -WindowSeconds $cfg.windowSeconds
+        }
+      }
+    } catch {
+      Write-AgentLog "Scale '$($s.scale)': read failed - $($_.Exception.Message)" 'WARN'
+      try { $sp.Close() } catch { }
+      $ports[$s.scale] = $null
+    }
+  }
+
+  $due = @()
+  foreach ($s in $cfg.scales) {
+    $w = $windows[$s.scale]
+    $r = Get-WindowReading -Window $w -SettledSpreadLb $cfg.settledSpreadLb
+    if (Test-ShouldPost -Window $w -Reading $r -Cfg $cfg) {
+      $due += New-Sample -Scale $s.scale -Reading $r
+      $w.LastPostLb = $r.Lb
+      $w.LastPostAt = Get-Now
+    }
+  }
+
+  if ($due.Count) {
+    if ($DryRun) {
+      $due | ForEach-Object { Write-AgentLog ("POST (dry) {0} = {1} lb  stable={2} spread={3}" -f $_.scale, $_.lb, $_.stable, $_.spread) }
+    } else {
+      try {
+        $res = Send-Samples -Cfg $cfg -Samples $due
+        if ($res.rejected -and @($res.rejected).Count) {
+          Write-AgentLog ("Server rejected: " + ($res.rejected | ConvertTo-Json -Compress)) 'WARN'
+        }
+      } catch {
+        # A failed post is DROPPED, not queued. The backend only ever uses the
+        # latest value, so replaying stale weights after an outage would be
+        # worse than the gap - and the gap shows on the dashboard as a stale
+        # scale, which is the truth.
+        Write-AgentLog "Post failed: $($_.Exception.Message)" 'WARN'
+      }
+    }
+  }
+
+  # Re-open anything that dropped. An adapter pulled out and plugged back in
+  # must recover on its own rather than wait for somebody to notice.
+  if (((Get-Date) - $lastReopen).TotalSeconds -ge 10) {
+    $lastReopen = Get-Date
+    $portMap = Get-SerialPortMap
+    foreach ($s in $cfg.scales) {
+      if ($null -ne $ports[$s.scale] -and $ports[$s.scale].IsOpen) { continue }
+      try {
+        $ports[$s.scale] = Open-ScalePort -ScaleCfg $s -PortMap $portMap
+        Write-AgentLog "Scale '$($s.scale)' reconnected on $($ports[$s.scale].PortName)"
+      } catch { }
+    }
+  }
+
+  if ($Once) { Write-AgentLog "-Once: exiting after one cycle."; break }
+  Start-Sleep -Milliseconds 250
+}
+
+foreach ($sp in $ports.Values) { if ($sp -and $sp.IsOpen) { $sp.Close() } }

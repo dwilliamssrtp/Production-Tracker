@@ -1,0 +1,21 @@
+{
+  "apiUrl": "https://mkgbaprutwznmvegpqak.supabase.co/rest/v1/rpc/api_scale_push",
+  "apiKey": "sb_publishable_rQcUUEceJWPGw2mX0QE_0w_R6fbt8FG",
+
+  "_deviceKey": "Created by an admin in the tracker and shown once. This is NOT a user login - it can only write scale weights, so a key lifted off the factory laptop buys fake weights and nothing else.",
+  "deviceKey": "PASTE_DEVICE_KEY_HERE",
+
+  "_scales": "One entry per wired scale. 'serial' is the FTDI adapter's hardware serial - run  .\\scale-agent.ps1 -ListPorts  to see them. Pinning to the serial is what stops two scales swapping when Windows renumbers the COM ports. 'port' is only used if the serial cannot be found, and that fallback is logged.",
+  "scales": [
+    { "scale": "liner", "serial": "PASTE_ADAPTER_SERIAL", "port": "COM9", "baud": 9600 }
+  ],
+
+  "_changeLb": "Post when the weight moves at least this many pounds.",
+  "changeLb": 5,
+
+  "_heartbeatSeconds": "Post at least this often even when nothing changes. This is what proves the agent is alive rather than stuck.",
+  "heartbeatSeconds": 30,
+
+  "_windowSeconds": "Seconds of frames to take a median across. A single frame is too noisy - the real scale spanned 12 lb while reporting 'stable'.",
+  "windowSeconds": 3
+}
