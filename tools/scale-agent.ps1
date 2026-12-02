@@ -501,7 +501,10 @@ while ($true) {
 
   if ($due.Count) {
     if ($DryRun) {
-      $due | ForEach-Object { Write-AgentLog ("POST (dry) {0} = {1} lb  stable={2} spread={3}" -f $_.scale, $_.lb, $_.stable, $_.spread) }
+      # A sample carries 'serial', not 'scale' - reading the old field printed a
+      # blank where the adapter should be, which is the one thing a dry run is
+      # for when more than one scale is connected.
+      $due | ForEach-Object { Write-AgentLog ("POST (dry) {0} = {1} lb  stable={2} spread={3}" -f $_.serial, $_.lb, $_.stable, $_.spread) }
     } else {
       try {
         $res = Send-Samples -Cfg $cfg -Samples $due
