@@ -96,3 +96,72 @@
 --   0 functions without a pinned search_path, 0 api_* overloads
 --   synthetic SYNTH-% samples removed afterwards (verified 0 left)
 -- ---------------------------------------------------------------------------
+
+-- ===========================================================================
+-- 2026-12-04, later the same day: SMALL BUCKETS
+-- ===========================================================================
+-- The floor confirmed Coverline tops the box up from a SMALL BUCKET,
+-- gradually. That breaks everything above in a way that is silent, and
+-- therefore worse than an error.
+--
+-- A bucket smaller than the deadband never confirms a turn, so it is absorbed
+-- as noise and netted straight out of consumption:
+--
+--     draw 1000 -> 500, add one 25 lb bucket, draw 500+25 -> 400
+--     truth    625 consumed, 25 added
+--     measured 600 consumed       <- the bucket silently cancelled 25 lb
+--
+-- Twenty buckets across a reel is 500 lb quietly missing, with nothing on the
+-- report to say so.
+--
+-- The deadband could not simply be lowered. Inside 10-minute windows - too
+-- short for the ~5 lb/h drift to contribute - the noise band at ~1,079 lb
+-- averages 4.6 lb and reaches 29 lb at worst. The 56 lb scale never exceeds
+-- 1 lb in the same test. Noise scales with load, and a 25 lb bucket sits
+-- inside the band at gaylord weights.
+--
+-- Fix: resample to per-window MEDIANS before deciding. Two passes, because
+-- resampling must not blur a box swap - handling steps are found on the RAW
+-- samples and their amounts taken from the raw pair, while the hysteresis
+-- between them runs on medians.
+--
+-- Window size matters more than expected. At 10 minutes the extruder draws
+-- ~10 lb per window, comparable to the bucket itself, so the median blurs the
+-- two together and SHRINKS the measured swing - it undercounted 710 against a
+-- truth of 800. Measured across the grid (synthetic bucket run / real
+-- stationary box):
+--
+--   resample  deadband   consumed(800)  added(200)  phantom(0)
+--      0 min     12          882            284        211
+--      1 min     12          798            200         97
+--      1 min     15          798            200         85   <- chosen
+--      1 min     20          798            200         51
+--      2 min     15          782            184         62
+--     10 min     15          710            120         22
+--
+-- 1 minute / 15 lb: 99.75% on consumption, added exact, and still 10 lb of
+-- margin under a 25 lb bucket. The cost is ~85 lb of phantom over 38 h
+-- (2.2 lb/h) on the FAULTY cell, against 0 at the old 30 lb deadband. That is
+-- the price of seeing buckets at all, and it shrinks on a healthy cell.
+--
+-- APPLIED as: scale_cycles_resampled, scale_cycles_resampled_fix,
+--             scale_segments_pass_resample
+-- Settings:   scale_deadband_lb 30 -> 15, scale_resample_minutes = 1 (new)
+--
+-- A BUG WORTH REMEMBERING: _scale_segments called _scale_cycles with five
+-- arguments, so the new sixth fell back to its default of 10 minutes and
+-- scale_resample_minutes did nothing at all. Adding a defaulted parameter to a
+-- function with existing callers silently changes their behaviour. Pass it.
+--
+-- Full regression at 15 / 50 / 1, after the fix:
+--   Coverline, small bucket x8      truth 800 /200   got 798 /200
+--   Baseline, box swapped           truth 1680/1030  got 1680/1030  EXACT
+--   Coverline, bulk refill in place truth 2040/1490  got 2000/1450
+--   REAL stationary drifting box    truth 0          got 85
+--   REAL flat 56 lb load, 40 h      truth 0          got 1
+--   0 unpinned search_path, 0 api_* overloads, 1 _scale_cycles, 0 test rows
+--
+-- The floor is the scale, not the software. Detecting a 25 lb bucket against a
+-- +/-15 lb noise band is marginal by nature. If the buckets turn out smaller
+-- than ~15 lb, the honest answer is to log the top-ups and take consumption
+-- from the mass balance (start - end + added) instead.
