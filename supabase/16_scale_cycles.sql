@@ -286,3 +286,54 @@
 -- sat at 562 lb DEAD FLAT for 18 minutes -- 36 consecutive samples, not a pound
 -- moved. Either the line was stopped, or that box was not feeding the extruder
 -- at the time. Real production cannot read zero for 18 minutes.
+
+-- ---------------------------------------------------------------------------
+-- PAUSE AND RESUME: THE BOX GOES TO THE DRYER AND COMES BACK HEAVIER
+-- ---------------------------------------------------------------------------
+-- 2026-12-04, LP1075 - 1 Coverline. Production started at 655 lb, ran down to
+-- 559 (purge + a test pipe, 95 lb, all three marks labelled), then a cracked
+-- water pipe stopped the day. The plan: top the box up, dry the material, put
+-- the box back on the scale in the morning and carry on with the SAME reel.
+--
+-- There is no pause on the weight side, and none is needed. api_start_downtime
+-- only inserts a downtime_events row -- it writes no 'end' scale event and does
+-- not touch <pfx>_status. So the detection window (min start event -> max end
+-- event, else now()) simply stays open across the night.
+--
+-- Simulated the whole plan on a throwaway serial, 30/50/1/3/3:
+--
+--   1  draw              655 -> 559      96    19:15 -> 20:30  day 1
+--   2  handling_remove   559 -> 12      547    20:30 -> 20:35  box off, forklift
+--   3  handling_add       14 -> 1480   1466    06:40 -> 13:00  box back, full
+--   4  draw             1480 -> 1300    180    13:00 -> 14:45  day 2
+--
+--   Consumed 276   Added 1466   Removed 547
+--
+-- Two things make this come out right:
+--   * every break RESETS the anchor (anchor := r.lb; dir := -1), so day 2's
+--     draw is measured from 1480, not from 655. No phantom loss when the box
+--     leaves, no phantom gain when it returns heavier.
+--   * the 2 lb the empty platform drifted overnight stayed inside the 30 lb
+--     deadband, so it did not surface as a fill.
+--
+-- ---------------------------------------------------------------------------
+-- Added and Removed are SEPARATE buckets, never folded into used weight
+-- ---------------------------------------------------------------------------
+-- Consumed sums kind='draw' and nothing else. Box on / box off are reported as
+-- their own rows and reach Added / Removed only. They are never added to, nor
+-- subtracted from, material used.
+--
+-- This was put to the floor on 2026-12-04 and CONFIRMED as the wanted
+-- behaviour: keep handling completely separate and let the operator record the
+-- off-scale top-up in the notes. Do NOT "improve" this later by netting the
+-- handling pair into Added or into Consumed.
+--
+-- The known consequence, accepted: Added reads 1466 lb -- the whole returning
+-- box, not the 921 lb that actually went in (1480 - 559). The honest figure is
+-- Added - Removed = 1466 - 547 = 919, the 2 lb gap being the overnight drift.
+-- Nobody does that subtraction for you; the notes carry the real number. An
+-- Added column that means "material that actually entered the box" was offered
+-- and declined.
+--
+-- Also do not press Undo start to resume -- it deletes the 'start' event and
+-- with it the 655 lb baseline. Resuming needs no action on the weight side.
