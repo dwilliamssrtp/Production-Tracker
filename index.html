@@ -1349,6 +1349,29 @@ function nowLocalInputValue(){
   return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
 }
 function fmtTime(iso){ if(!iso) return '—'; var d=new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
+/* Clock only, no date. For the second half of a time range, where repeating the
+ * date turns "8:43 AM -> 8:48 AM" into two full timestamps and the row stops
+ * being readable. */
+function fmtHM(iso){
+  if(!iso) return '—';
+  var d = new Date(iso); if (isNaN(d)) return iso;
+  var h = d.getHours(), m = d.getMinutes(), ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12; if (h === 0) h = 12;
+  return h + ':' + String(m).padStart(2,'0') + ' ' + ap;
+}
+/* "Dec 4, 8:43 AM -> 8:48 AM", and the date repeated only if it crossed a day. */
+function fmtSpan(fromIso, toIso){
+  if (!fromIso) return '—';
+  if (!toIso || toIso === fromIso) return fmtClockIso(fromIso);
+  var a = new Date(fromIso), b = new Date(toIso);
+  if (isNaN(a) || isNaN(b)) return fmtTime(fromIso) + ' → ' + fmtTime(toIso);
+  return fmtClockIso(fromIso) + ' → ' +
+         (a.toDateString() === b.toDateString() ? fmtHM(toIso) : fmtClockIso(toIso));
+}
+function fmtClockIso(iso){
+  if(!iso) return '—';
+  var d = new Date(iso); return isNaN(d) ? iso : fmtClock(d);
+}
 function fmtRel(iso){
   if(!iso) return '—';
   var mins = Math.round((Date.now() - new Date(iso).getTime())/60000);
@@ -6460,20 +6483,47 @@ function rpScaleConsumptionHtml(data, sec){
         handling_add:    {t:'Box on',           c:'muted'},
         handling_remove: {t:'Box off',          c:'muted'}
       };
+      /* Every row now says the two weights in words: "Refilled by hand from 141
+       * lb to 561 lb". The old layout had a From and a To column holding TIMES,
+       * with the weights off in High and Low — so the two columns that read like
+       * "from X to Y" were the clock, and the pair you actually wanted was two
+       * columns further right under different names. Weights go in the sentence,
+       * the clock gets one column called When, and the change carries a sign so
+       * the direction is never in doubt. */
+      /* The sign comes from the two weights, not from a list of kinds. A list
+       * has to be kept in step with the database by hand, and a kind added there
+       * but missed here would print a refill as a loss — the data already says
+       * which way the weight went. */
       var segRows = (f.Cycles || []).map(function(s){
-        var k = KIND[s.Kind] || {t: s.Kind, c:''};
-        var amt = round4(num(s.Amount));
+        var k    = KIND[s.Kind] || {t: s.Kind, c:''};
+        var a    = num(s.Start), b = num(s.End), amt = num(s.Amount);
+        var says = (a === null || b === null)
+          ? k.t + ' <span class="suspect">(weight not recorded &mdash; scale was down)</span>'
+          : k.t + ' from <b>' + round4(a) + ' lb</b> to <b>' + round4(b) + ' lb</b>';
         return '<tr' + (k.c ? ' class="'+k.c+'"' : '') + '><td>' + s.Seq + '</td>' +
-          '<td class="l">' + k.t + (s.Slow ? ' <span class="suspect">(crept up over hours)</span>' : '') + '</td>' +
-          '<td class="l">' + esc(fmtTime(s.From)) + '</td><td class="l">' + esc(fmtTime(s.To)) + '</td>' +
-          '<td class="num">' + round4(num(s.Start)) + '</td><td class="num">' + round4(num(s.End)) + '</td>' +
-          '<td class="num">' + (s.Kind === 'draw' ? '<b>' + amt + '</b>' : amt) + '</td></tr>';
+          '<td class="l">' + says +
+            (s.Slow ? ' <span class="suspect">(crept up over hours)</span>' : '') + '</td>' +
+          '<td class="num">' + (amt === null || a === null || b === null ? '&mdash;'
+            : (b > a ? '+' : '&minus;') + round4(amt) + ' lb') + '</td>' +
+          '<td class="l">' + esc(fmtSpan(s.From, s.To)) + '</td></tr>';
       }).join('');
       if (!segRows) return;
+
+      /* The one-line version, for whoever is not going to read the table. */
+      var recap = (f.Cycles || []).filter(function(s){
+        return s.Kind !== 'draw' && num(s.Start) !== null && num(s.End) !== null;
+      }).map(function(s){
+        var k = KIND[s.Kind] || {t: s.Kind};
+        return k.t.toLowerCase() + ' from ' + round4(num(s.Start)) + ' to ' +
+               round4(num(s.End)) + ' lb at ' + fmtClockIso(s.From);
+      });
+
       html += '<div class="muted" style="margin:10px 0 4px;font-size:10px">' +
         esc(f.Label || f.Serial) + ' <span style="opacity:.6">' + esc(f.Serial) + '</span></div>' +
-        '<table class="tbl"><thead><tr><th>#</th><th class="l">What happened</th><th class="l">From</th><th class="l">To</th>' +
-        '<th>High</th><th>Low</th><th>lb</th></tr></thead><tbody>' +
+        (recap.length ? '<p class="muted" style="margin:0 0 6px;font-size:11px">' +
+          esc(recap.join('; ')) + '.</p>' : '') +
+        '<table class="tbl"><thead><tr><th>#</th><th class="l">What happened</th>' +
+        '<th>Change</th><th class="l">When</th></tr></thead><tbody>' +
         segRows + '</tbody></table>';
     });
   });
