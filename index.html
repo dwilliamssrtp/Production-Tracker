@@ -2239,16 +2239,21 @@ function scalesFieldsHtml(section, wo){
    * existed at all. The job was then started with no scale ticked, so no start
    * weight was captured and the report had no consumption block, with nothing
    * anywhere saying why. Say it instead of hiding it. */
+  /* Worded as a statement of fact, not a fault. A scale is often off on
+   * purpose — the liner adapter was unplugged deliberately — and a notice that
+   * tells you to switch it back on every time you open the work order is a
+   * notice people learn to ignore, which defeats the point of having it. */
   if (!mine.length){
     var off = STATE.scales.filter(function(s){ return !s.Active && s.Section === section; });
     if (!off.length) return '';
     return '<div class="fld" style="margin-top:14px"><label>Floor scales</label></div>' +
-      '<p class="suspect" style="margin:0 0 6px">' +
+      '<p class="muted" style="margin:0 0 6px">' +
       off.map(function(s){ return esc(s.Label); }).join(', ') +
       (off.length === 1 ? ' is' : ' are') + ' switched off, so ' + esc(section) +
-      ' cannot record weights on this job — no start weight, and no consumption on the ' +
-      'report. Turn ' + (off.length === 1 ? 'it' : 'them') + ' back on in ' +
-      '<b>Admin &rarr; Floor scales</b>, then tick the scale here.</p>';
+      ' records no weights on this job &mdash; no start weight, and no consumption on the ' +
+      'report. If that is not intended, switch ' + (off.length === 1 ? 'it' : 'them') +
+      ' on in <b>Admin &rarr; Floor scales</b> and tick ' +
+      (off.length === 1 ? 'it' : 'them') + ' here.</p>';
   }
 
   var dl = '<datalist id="dl_scaleMat">' +
