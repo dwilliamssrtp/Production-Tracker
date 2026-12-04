@@ -2231,6 +2231,45 @@ function scaleLabel(key){
   return (s && s.Label) || key;
 }
 
+/* "no reading" meant three different things and told you none of them.
+ *
+ * There is one spare serial adapter between three roles, so the normal state of
+ * this plant is that some scale has no cable. Those cases are not the same and
+ * the fix for each is different:
+ *
+ *   no adapter assigned      the cable is on another scale. Nothing to wait for.
+ *   assigned but silent      the cable is in the scale but not the laptop, or the
+ *                            USB port died. A number will never arrive until
+ *                            somebody walks over. Say HOW LONG - 4 hours reads
+ *                            very differently from 2 minutes.
+ *   live                     show the weight.
+ *
+ * Ticking a scale in the first two states records a null weight, not a wrong
+ * one, so nothing here is dangerous - it is just silent, and silence is what
+ * cost a reel this afternoon.
+ */
+function scaleWiringHtml(s){
+  var feeds = Number(s.Feeds || 0);
+  if (!feeds)
+    return '<span class="suspect" title="Assign an adapter in Admin &rarr; Floor scales">' +
+           'no cable &mdash; records nothing</span>';
+  if (s.Lb === null || s.Lb === undefined || s.Stale){
+    var age = Number(s.AgeSeconds);
+    return '<span class="suspect">' +
+      (isFinite(age) && age > 0 ? 'silent ' + fmtAge(age) : 'never reported') +
+      '</span>';
+  }
+  return '<span class="muted">now ' + esc(String(s.Lb)) + ' lb</span>';
+}
+function fmtAge(sec){
+  if (sec < 90) return Math.round(sec) + 's';
+  var m = Math.round(sec/60);
+  if (m < 90) return m + ' min';
+  var h = Math.floor(m/60);
+  if (h < 48) return h + 'h ' + (m%60) + 'm';
+  return Math.floor(h/24) + ' days';
+}
+
 function scalesFieldsHtml(section, wo){
   if (STATE.scales === null) return '<p class="muted">Loading scales&hellip;</p>';
   var mine = STATE.scales.filter(function(s){ return s.Active && s.Section === section; });
@@ -2266,9 +2305,7 @@ function scalesFieldsHtml(section, wo){
     mine.map(function(s){
       var c = scaleCfg(wo, s.Key);
       var on = !!c.on;
-      var live = (s.Lb === null || s.Lb === undefined || s.Stale)
-        ? '<span class="muted">no reading</span>'
-        : '<span class="muted">now ' + esc(String(s.Lb)) + ' lb</span>';
+      var live = scaleWiringHtml(s);
       return '<div class="row" style="align-items:flex-end;gap:10px;margin-bottom:6px">' +
         '<label style="display:flex;align-items:center;gap:6px;white-space:nowrap">' +
           '<input type="checkbox" id="f_scale_'+s.Key+'_on"'+(on?' checked':'')+'> ' + esc(s.Label) +
