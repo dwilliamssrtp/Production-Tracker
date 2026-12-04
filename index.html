@@ -504,6 +504,7 @@ var STATE = {
   pipeCode: '', workOrderCode: '',
   pipe: null, workOrder: null, siblingPipes: [],
   readings: [], thicknessChecks: [], notes: [], photos: [], materialUsage: [], problemReports: [], downtimeEvents: [], extruderRuns: [],
+  scaleEvents: [], scaleSegments: {},
   section: 'Baseline',
   dashTimer: null,
   tvPage: 0, tvPageTimer: null, tvDrillWO: null, tvDrillPipe: null, tvSection: null, tvPipeData: null,
@@ -715,7 +716,17 @@ function supaRoute(action, a){
     case 'addMaterialUsage': return ['api_add_material_usage', {
       p_token: t, p_pipe_code: a.pipeCode, p_section: a.section || '', p_operator: a.operator || '',
       p_material: a.material || '', p_lot_number: a.lotNumber || '',
-      p_start_weight: supaNum(a.startWeight), p_end_weight: supaNum(a.endWeight)}];
+      p_start_weight: supaNum(a.startWeight), p_end_weight: supaNum(a.endWeight),
+      p_purge_weight: supaNum(a.purgeWeight)}];
+
+    /* Explicit start of a section. Until now a section began implicitly on the first
+     * reading, so the weight at the moment production actually started was never
+     * recorded — which is the one number every consumption figure is measured from. */
+    case 'startSection': return ['api_start_section', {
+      p_token: t, p_pipe_code: a.pipeCode, p_section: a.section, p_operator: a.operator || ''}];
+    case 'markScaleWeight': return ['api_mark_scale_weight', {
+      p_token: t, p_pipe_code: a.pipeCode, p_section: a.section,
+      p_operator: a.operator || '', p_label: a.label || ''}];
     case 'addProblemReport': return ['api_add_problem_report', {
       p_token: t, p_pipe_code: a.pipeCode, p_section: a.section || '', p_operator: a.operator || '',
       p_footage_marker: supaNum(a.footageMarker), p_description: a.description, p_timestamp: a.timestamp}];
@@ -1473,6 +1484,8 @@ function applyPipeData(data){
   STATE.problemReports = data.problemReports || [];
   STATE.downtimeEvents = data.downtimeEvents || [];
   STATE.extruderRuns = data.extruderRuns || [];
+  STATE.scaleEvents = data.scaleEvents || [];
+  STATE.scaleSegments = data.scaleSegments || {};
 }
 
 function reloadPipe(pipeCode){
@@ -2142,6 +2155,53 @@ function scaleCfg(wo, key){
   return all[key] || {};
 }
 
+/* Does this work order run any scale on this section? Drives whether the
+ * "Save weight now" button is worth drawing at all — a button that always
+ * errors is worse than no button. */
+function sectionHasScales(section){
+  var wo = STATE.workOrder;
+  if (!wo || !STATE.scales) return false;
+  return STATE.scales.some(function(s){
+    return s.Active && s.Section === section && !!scaleCfg(wo, s.Key).on;
+  });
+}
+
+function scaleEventsFor(section, kind){
+  return (STATE.scaleEvents || []).filter(function(e){
+    return e.Section === section && e.Kind === kind;
+  });
+}
+
+/* One line under the status strip showing what was captured at Start, and the
+ * marks saved since. Stale captures are shown as "no weight" rather than
+ * omitted: knowing the scale was down at the start is the useful part. */
+function sectionStartWeightHtml(section){
+  var starts = scaleEventsFor(section, 'start');
+  var marks  = scaleEventsFor(section, 'mark');
+  if (!starts.length && !marks.length) return '';
+
+  var fmtEvt = function(e){
+    var v = (e.Lb === null || e.Lb === undefined || e.Lb === '')
+      ? '<span class="suspect">no weight'+(e.Stale ? ' (scale was down)' : '')+'</span>'
+      : '<b>'+esc(String(e.Lb))+' lb</b>';
+    return esc(scaleLabel(e.ScaleKey)) + ' ' + v;
+  };
+
+  return '<div class="muted" style="margin-top:8px;font-size:11px">' +
+    (starts.length ? '<div>Start weight &middot; ' + starts.map(fmtEvt).join(' &nbsp; ') +
+      ' <span style="opacity:.7">' + esc(fmtTime(starts[0].Timestamp)) + '</span></div>' : '') +
+    (marks.length ? '<div style="margin-top:3px">Saved weights &middot; ' + marks.length + ' &mdash; ' +
+      marks.slice(-3).map(function(e){
+        return fmtEvt(e) + (e.Label ? ' <i>('+esc(e.Label)+')</i>' : '');
+      }).join(' &nbsp; ') + (marks.length > 3 ? ' <span style="opacity:.7">&hellip; see report</span>' : '') + '</div>' : '') +
+    '</div>';
+}
+
+function scaleLabel(key){
+  var s = (STATE.scales || []).filter(function(x){ return x.Key === key; })[0];
+  return (s && s.Label) || key;
+}
+
 function scalesFieldsHtml(section, wo){
   if (STATE.scales === null) return '<p class="muted">Loading scales&hellip;</p>';
   var mine = STATE.scales.filter(function(s){ return s.Active && s.Section === section; });
@@ -2169,8 +2229,48 @@ function scalesFieldsHtml(section, wo){
         '<div class="fld" style="width:140px"><label>Lot (optional)</label>' +
           '<input id="f_scale_'+s.Key+'_lot" value="'+esc(c.lot||'')+'"></div>' +
         '<div style="padding-bottom:8px">'+live+'</div>' +
-      '</div>';
+      '</div>' +
+      blendFieldsHtml(section, s, c);
     }).join('');
+}
+
+/* Coverline blends.
+ *
+ * The cover is usually a base resin plus a few percent of something else — a
+ * colour or UV masterbatch. It all goes into the same gaylord and over the same
+ * scale, so the split can only ever be ARITHMETIC from the recipe, never a
+ * measurement. The report says so plainly where it prints the breakdown.
+ *
+ * Three fixed slots rather than add/remove buttons: the whole form re-renders on
+ * every change, so dynamic rows would need state this page does not otherwise
+ * keep, to solve a problem nobody has — two additives is already unusual.
+ */
+var BLEND_SLOTS = 3;
+
+function blendFieldsHtml(section, s, c){
+  if (section !== 'Coverline') return '';
+  var blend = c.blend || [];
+  var used  = blend.reduce(function(n, b){ var p = Number(b.pct); return n + (isFinite(p) ? p : 0); }, 0);
+
+  var slots = '';
+  for (var i = 0; i < BLEND_SLOTS; i++){
+    var b = blend[i] || {};
+    slots +=
+      '<div class="row" style="align-items:flex-end;gap:10px;margin-bottom:4px">' +
+        '<div class="fld" style="flex:1;min-width:160px"><label>Additive '+(i+1)+'</label>' +
+          '<input id="f_blend_'+s.Key+'_'+i+'_mat" list="dl_scaleMat" value="'+esc(b.material||'')+'" placeholder="e.g. PPMBUVYL - Yellow"></div>' +
+        '<div class="fld" style="width:110px"><label>Percent</label>' +
+          '<input id="f_blend_'+s.Key+'_'+i+'_pct" type="number" step="0.01" min="0" max="100" value="'+esc(b.pct===undefined?'':b.pct)+'" placeholder="3"></div>' +
+      '</div>';
+  }
+
+  return '<div style="margin:2px 0 10px 18px;padding-left:12px;border-left:2px solid var(--line)">' +
+    '<div class="muted" style="font-size:10px;margin-bottom:4px">Blend &mdash; the base material above makes up the rest. ' +
+      'The report splits the weight this scale consumed by these percentages; it is calculated, not weighed.</div>' +
+    slots +
+    '<div class="muted" style="font-size:10px">Base material: <b>' + round4(100 - used) + '%</b>' +
+      (used > 100 ? ' <span class="suspect">&mdash; additives add up to more than 100%</span>' : '') + '</div>' +
+    '</div>';
 }
 
 /* ===================== SCALE ADMIN =====================
@@ -2424,6 +2524,19 @@ function collectScalesForm(){
       material: (E('f_scale_'+s.Key+'_material') || {}).value || '',
       lot:      (E('f_scale_'+s.Key+'_lot') || {}).value || ''
     };
+
+    // Blend slots are Coverline-only and may not be on the page at all. A slot
+    // needs both a name and a percentage to count — half a row is a typo, not
+    // an additive, and silently storing it would skew every split that follows.
+    var blend = [];
+    for (var i = 0; i < BLEND_SLOTS; i++){
+      var mEl = E('f_blend_'+s.Key+'_'+i+'_mat'), pEl = E('f_blend_'+s.Key+'_'+i+'_pct');
+      if (!mEl || !pEl) continue;
+      var mat = (mEl.value || '').trim(), pct = Number(pEl.value);
+      if (!mat || !isFinite(pct) || pct <= 0) continue;
+      blend.push({material: mat, pct: pct});
+    }
+    if (blend.length) out[s.Key].blend = blend;
   });
   return out;
 }
@@ -3093,9 +3206,17 @@ function viewOperator(){
     '<div class="row" style="margin-top:10px" id="completeRow">' +
       '<span class="muted">Section status: '+pillHtml(status)+'</span>' +
       '<span class="spacer"></span>' +
-      (status!=='Complete' ? '<button class="btn sm" id="showCompleteBtn">Mark '+sec+' complete</button>' :
+      /* Start comes before Complete in the strip because that is the order the
+       * shift runs in. It only exists while the section is untouched — pressing
+       * it twice would overwrite the real start weight with a mid-run one, which
+       * the server refuses anyway. */
+      (status === 'Not started' ? '<button class="btn pri sm" id="startSectionBtn">Start '+sec+' production</button>' : '') +
+      (sectionHasScales(sec) && status !== 'Complete'
+        ? ' <button class="btn sm" id="markWeightBtn">Save weight now</button>' : '') +
+      (status!=='Complete' ? ' <button class="btn sm" id="showCompleteBtn">Mark '+sec+' complete</button>' :
         '<span class="ok">Completed '+fmtTime(pipe[prefix+'_CompletedAt'])+(pipe[prefix+'_ActualLength']!=='' ? ' &middot; '+pipe[prefix+'_ActualLength']+' ft' : '')+'</span>') +
     '</div>' +
+    sectionStartWeightHtml(sec) +
     (status!=='Complete' ? '<div class="row" id="completeForm" style="display:none;margin-top:8px">' +
       '<div class="fld" style="max-width:160px"><label>Actual length (ft)</label><input id="completeLength" type="number" step="1"></div>' +
       '<button class="btn sm" id="cancelCompleteBtn" style="align-self:flex-end">Cancel</button>' +
@@ -3675,32 +3796,45 @@ function materialUsageCardHtml(sec){
     '<div class="grid g4" style="margin-top:8px">' +
       '<div class="fld"><label>Start weight (lbs)</label><input id="matStart" type="number" step="0.1"></div>' +
       '<div class="fld"><label>End weight (lbs)</label><input id="matEnd" type="number" step="0.1"></div>' +
+      /* Purge is recorded next to used weight, never subtracted from it: purging
+       * happens before the box reaches the scale, so that material was never
+       * weighed in to begin with. Subtracting it would double-count the loss. */
+      '<div class="fld"><label>Purge weight (lbs)</label><input id="matPurge" type="number" step="0.1" placeholder="optional"></div>' +
       '<div class="kpi"><b>Used</b><span id="matUsed">&mdash;</span></div>' +
     '</div>' +
+    '<p class="muted" style="margin:4px 0 0;font-size:10px">Purge is tracked on its own and is <b>not</b> taken off the used weight. Log a purge with no start/end weight if it is not tied to a particular box.</p>' +
     '<datalist id="matSuggestions">' + MATERIAL_SUGGESTIONS.map(function(m){ return '<option value="'+esc(m)+'">'; }).join('') + '</datalist>' +
     '<div class="row" style="margin-top:8px"><button class="btn pri" id="submitMaterialBtn">Log material usage</button></div>' +
     (rows.length ? materialSummaryHtml(rows) + materialTableHtml(rows) : '<p class="muted">No material usage logged yet.</p>'),
     countNote(rows.length, 'load'));
 }
 
+function matNum(v){ return (v === '' || v === null || v === undefined) ? null : Number(v); }
+
 function materialSummaryHtml(rows){
-  var totals = {};
+  var used = {}, purged = {};
   rows.forEach(function(m){
     var key = m.Material || '(unspecified)';
-    if (m.UsedWeight !== '' && m.UsedWeight !== undefined) totals[key] = (totals[key]||0) + Number(m.UsedWeight);
+    var u = matNum(m.UsedWeight), p = matNum(m.PurgeWeight);
+    if (u !== null) used[key]   = (used[key]||0) + u;
+    if (p !== null) purged[key] = (purged[key]||0) + p;
   });
-  var keys = Object.keys(totals);
+  // Purge is shown as its own tile rather than folded into "used", because it
+  // was never weighed in: the two numbers answer different questions.
+  var keys = Object.keys(used).concat(Object.keys(purged).filter(function(k){ return !(k in used); }));
   if (!keys.length) return '';
   return '<div class="kpis" style="margin-top:10px">' + keys.map(function(k){
-    return '<div class="kpi"><b>'+esc(k)+'</b><span>'+round4(totals[k])+'</span><i>lbs used</i></div>';
+    return (k in used ? '<div class="kpi"><b>'+esc(k)+'</b><span>'+round4(used[k])+'</span><i>lbs used</i></div>' : '') +
+           (k in purged ? '<div class="kpi"><b>'+esc(k)+'</b><span>'+round4(purged[k])+'</span><i>lbs purged</i></div>' : '');
   }).join('') + '</div>';
 }
 
 function materialTableHtml(rows){
-  return '<table style="margin-top:8px"><thead><tr><th class="l">Time</th><th class="l">Material</th><th>Lot #</th><th>Start</th><th>End</th><th>Used</th><th>Operator</th></tr></thead><tbody>' +
+  return '<table style="margin-top:8px"><thead><tr><th class="l">Time</th><th class="l">Material</th><th>Lot #</th><th>Start</th><th>End</th><th>Used</th><th>Purged</th><th>Operator</th></tr></thead><tbody>' +
     rows.map(function(m){
       return '<tr><td class="l">'+esc(fmtTime(m.Timestamp))+'</td><td class="l">'+esc(m.Material)+'</td><td>'+esc(m.LotNumber)+'</td>' +
-        '<td class="num">'+esc(m.StartWeight)+'</td><td class="num">'+esc(m.EndWeight)+'</td><td class="num">'+esc(m.UsedWeight)+'</td><td>'+esc(m.Operator)+'</td></tr>';
+        '<td class="num">'+esc(m.StartWeight)+'</td><td class="num">'+esc(m.EndWeight)+'</td><td class="num">'+esc(m.UsedWeight)+'</td>' +
+        '<td class="num">'+esc(m.PurgeWeight)+'</td><td>'+esc(m.Operator)+'</td></tr>';
     }).join('') + '</tbody></table>';
 }
 
@@ -3972,6 +4106,43 @@ function bindOperator(){
   if (sec === 'Setup') return;
   if (sec === 'Problems') { bindProblemReportTab(); return; }
 
+  var startBtn = E('startSectionBtn');
+  if (startBtn) startBtn.addEventListener('click', function(){
+    var operator = getOperatorName();
+    if (!confirm('Start '+sec+' production for reel '+STATE.pipeCode+'?\n\nThe weight on every scale this job runs is recorded now, as the start weight.')) return;
+    startBtn.disabled = true;
+    apiSave('startSection', {pipeCode: STATE.pipeCode, section: sec, operator: operator})
+      .then(function(res){
+        var evts = (res && res.events) || [];
+        var got  = evts.filter(function(e){ return e.Lb !== null && e.Lb !== undefined && e.Lb !== ''; });
+        // Say plainly when the start weight did not land. An operator who thinks
+        // it was captured will not go and fix the scale.
+        if (!evts.length)      toast(sec+' started — no scales are switched on for this job');
+        else if (!got.length)  toast(sec+' started, but no scale was reporting — start weight NOT captured', true);
+        else if (got.length < evts.length) toast(sec+' started — only '+got.length+' of '+evts.length+' scales reported', true);
+        else                   toast(sec+' started — start weight captured');
+      })
+      .then(function(){ render(); })
+      .catch(function(err){ toast(err.message, true); startBtn.disabled = false; });
+  });
+
+  var markBtn = E('markWeightBtn');
+  if (markBtn) markBtn.addEventListener('click', function(){
+    var label = prompt('Label for this weight (optional) — e.g. "before box change", "end of shift"', '');
+    if (label === null) return;                 // Cancel, as distinct from an empty label
+    markBtn.disabled = true;
+    apiSave('markScaleWeight', {pipeCode: STATE.pipeCode, section: sec,
+                                operator: getOperatorName(), label: (label||'').trim()})
+      .then(function(res){
+        var evts = (res && res.events) || [];
+        var got  = evts.filter(function(e){ return e.Lb !== null && e.Lb !== undefined && e.Lb !== ''; });
+        toast(got.length ? 'Saved: ' + got.map(function(e){ return scaleLabel(e.ScaleKey)+' '+e.Lb+' lb'; }).join(', ')
+                         : 'Nothing saved — no scale was reporting', !got.length);
+      })
+      .then(function(){ render(); })
+      .catch(function(err){ toast(err.message, true); markBtn.disabled = false; });
+  });
+
   var showBtn = E('showCompleteBtn');
   if (showBtn) showBtn.addEventListener('click', function(){ E('completeForm').style.display = 'flex'; showBtn.parentElement.style.display = 'none'; });
   var cancelBtn = E('cancelCompleteBtn');
@@ -4078,10 +4249,17 @@ function bindOperator(){
       var material = E('matName').value.trim();
       if (!material){ toast('Enter a material name', true); return; }
       var ts = new Date(timeFieldValue('matTime')).toISOString();
+      // A row with no weights at all is a mis-click. The server refuses it too;
+      // catching it here saves the operator a round trip to find that out.
+      if (num(E('matStart').value) === null && num(E('matEnd').value) === null &&
+          num(E('matPurge').value) === null){
+        toast('Enter a start/end weight, a purge weight, or both', true); return;
+      }
       E('submitMaterialBtn').disabled = true;
       apiSave('addMaterialUsage', {
         pipeCode: STATE.pipeCode, section: sec, material: material, lotNumber: E('matLot').value.trim(),
-        startWeight: E('matStart').value, endWeight: E('matEnd').value, operator: operator, timestamp: ts
+        startWeight: E('matStart').value, endWeight: E('matEnd').value,
+        purgeWeight: E('matPurge').value, operator: operator, timestamp: ts
       }).then(function(){ toast('Material usage logged'); })
         .then(function(){ render(); })
         .catch(function(err){ toast(err.message, true); E('submitMaterialBtn').disabled = false; });
@@ -6031,6 +6209,137 @@ function rpMeasureBlockHtml(series, label, tt, problems){
  * Both are shown as their own row rather than dropped, so a gap in the lb/ft column has a
  * visible reason instead of looking like missing data.
  */
+/* ===================== WHAT THE REEL ACTUALLY ATE =====================
+ *
+ * The figure everyone wants is one number per material: how much went into this
+ * reel. It is built from the gaylord segments derived in _scale_segments, which
+ * is why the maths lives in the database and only the presentation lives here.
+ *
+ * Two consumption figures are shown deliberately. Consumed measures from where
+ * each segment began down to its low point. PeakConsumed measures from the
+ * highest reading seen. On a sound scale they are the same number. They part
+ * company only when the platform climbed above its own starting weight — drift,
+ * a tare, or somebody leaning on it — and when that happens you want to see it,
+ * not have it quietly inflate a yield figure.
+ */
+function rpScaleConsumptionHtml(data, sec){
+  var segs = (data.scaleSegments || {})[sec] || {};
+  var keys = Object.keys(segs);
+  if (!keys.length) return '';
+
+  var pipe   = data.pipe || {};
+  var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
+  var ft     = num(pipe[prefix+'_ActualLength']);
+  if (ft === null) ft = num(pipe[prefix+'_LastFootage']);
+
+  var marks = (data.scaleEvents || []).filter(function(e){
+    return e.Section === sec && e.Kind === 'mark';
+  });
+
+  var wv = function(v, stale){
+    if (v === null || v === undefined || v === '')
+      return '<span class="suspect">no weight'+(stale ? ' (scale down)' : '')+'</span>';
+    return round4(Number(v)) + ' lb';
+  };
+
+  var status = pipe[prefix+'_Status'];
+  var html = '<h3 style="margin-top:16px">Material consumed this reel' +
+    /* Scoped to the section rather than one button at the top of the page: the
+     * report covers all three, and a weight saved against the wrong one is worse
+     * than no weight at all. */
+    (status !== 'Complete'
+      ? ' <button class="btn sm no-print" data-markweight="'+esc(sec)+'" style="margin-left:8px;vertical-align:middle">Save weight now</button>'
+      : '') +
+    '</h3>';
+
+  keys.forEach(function(k){
+    var r = segs[k] || {};
+    var consumed = num(r.Consumed), peak = num(r.PeakConsumed), drift = num(r.Drift);
+
+    html += '<div class="muted" style="margin:12px 0 4px"><b>' + esc(r.Label || k) + '</b>' +
+      (r.Material ? ' &middot; ' + esc(r.Material) : '') +
+      (r.Lot ? ' &middot; lot ' + esc(r.Lot) : '') +
+      (r.BoxChanges ? ' &middot; ' + r.BoxChanges + ' box change' + (r.BoxChanges===1?'':'s') : '') +
+      '</div>';
+
+    html += '<div class="kpis">' +
+      '<div class="kpi"><b>Start weight</b><span>' +
+        (r.Start ? wv(r.Start.Lb, r.Start.Stale) : '<span class="muted">not recorded</span>') + '</span>' +
+        (r.Start ? '<i>' + esc(fmtTime(r.Start.At)) + '</i>' : '<i>started before this was added</i>') + '</div>' +
+      '<div class="kpi"><b>End weight</b><span>' +
+        (r.End ? wv(r.End.Lb, r.End.Stale) : '<span class="muted">still running</span>') + '</span>' +
+        (r.End ? '<i>' + esc(fmtTime(r.End.At)) + '</i>' : '') + '</div>' +
+      '<div class="kpi"><b>Consumed</b><span>' + (consumed === null ? '&mdash;' : round4(consumed) + ' lb') + '</span></div>' +
+      (ft ? '<div class="kpi"><b>Yield</b><span>' + (consumed === null ? '&mdash;' : round4(consumed/ft)) + '</span><i>lb/ft over ' + round4(ft) + ' ft</i></div>' : '') +
+      '</div>';
+
+    // Named loudly rather than footnoted. A drifting load cell is the one fault
+    // that makes every number on this page look perfectly reasonable and be wrong.
+    if (drift !== null && drift > 0){
+      html += '<p class="suspect" style="margin:6px 0 0;font-size:11px">' +
+        'This scale climbed ' + round4(drift) + ' lb above its own starting weight during the run. ' +
+        'Material cannot gain weight, so that is drift, a tare, or something resting on the platform. ' +
+        'Measured from the peak instead, consumption would read ' + (peak===null?'&mdash;':round4(peak)) +
+        ' lb &mdash; the ' + round4(consumed === null || peak === null ? 0 : peak - consumed) +
+        ' lb difference is not material. Have the cell checked before trusting this figure.</p>';
+    }
+
+    // Coverline blends: the split is arithmetic from the recipe, not a
+    // measurement. Only as right as the percentages someone typed.
+    var blend = r.Blend || [];
+    if (blend.length && consumed !== null){
+      var used = 0;
+      var rows = blend.map(function(b){
+        var pct = num(b.pct); if (pct === null) pct = 0;
+        used += pct;
+        return '<tr><td class="l">' + esc(b.material || '(unnamed)') + '</td><td class="num">' +
+          round4(pct) + '%</td><td class="num"><b>' + round4(consumed * pct / 100) + ' lb</b></td></tr>';
+      }).join('');
+      var basePct = 100 - used;
+      html += '<div class="muted" style="margin:10px 0 4px">Blend breakdown &mdash; calculated from the recipe, not weighed separately</div>' +
+        '<table class="tbl"><thead><tr><th class="l">Component</th><th>Share</th><th>Weight</th></tr></thead><tbody>' +
+        '<tr><td class="l">' + esc(r.Material || 'Base material') + '</td><td class="num">' + round4(basePct) + '%</td>' +
+        '<td class="num"><b>' + round4(consumed * basePct / 100) + ' lb</b></td></tr>' + rows +
+        '</tbody></table>' +
+        (basePct < 0 ? '<p class="suspect" style="margin:4px 0 0;font-size:11px">The additives add up to more than 100%. Fix the blend on the work order.</p>' : '');
+    }
+
+    (r.Feeds || []).forEach(function(f){
+      var segRows = (f.Segments || []).map(function(s){
+        var flags = [];
+        if (num(s.Drift) > 0) flags.push('<span class="suspect">+' + round4(num(s.Drift)) + ' lb climb</span>');
+        if (s.Rising) flags.push('<span class="suspect">ended heavier</span>');
+        return '<tr><td>' + s.N + '</td><td class="l">' + esc(fmtTime(s.From)) + '</td><td class="l">' + esc(fmtTime(s.To)) + '</td>' +
+          '<td class="num">' + round4(num(s.First)) + '</td><td class="num">' + round4(num(s.Peak)) + '</td>' +
+          '<td class="num">' + round4(num(s.Trough)) + '</td><td class="num"><b>' + round4(num(s.Consumed)) + '</b></td>' +
+          '<td>' + flags.join(' ') + '</td></tr>';
+      }).join('');
+      if (!segRows) return;
+      html += '<div class="muted" style="margin:10px 0 4px;font-size:10px">' +
+        esc(f.Label || f.Serial) + ' <span style="opacity:.6">' + esc(f.Serial) + '</span></div>' +
+        '<table class="tbl"><thead><tr><th>Box</th><th class="l">From</th><th class="l">To</th>' +
+        '<th>At start</th><th>Peak</th><th>Lowest</th><th>Consumed</th><th></th></tr></thead><tbody>' +
+        segRows + '</tbody></table>';
+    });
+  });
+
+  if (marks.length){
+    html += '<div class="muted" style="margin:12px 0 4px">Weights saved by hand</div>' +
+      '<table class="tbl"><thead><tr><th class="l">Time</th><th class="l">Scale</th><th>Weight</th>' +
+      '<th class="l">Label</th><th class="l">By</th></tr></thead><tbody>' +
+      marks.map(function(e){
+        // Label off the segment payload first: the report page may never have
+        // loaded STATE.scales, and the key alone means nothing to a reader.
+        var lbl = (segs[e.ScaleKey] && segs[e.ScaleKey].Label) || scaleLabel(e.ScaleKey);
+        return '<tr><td class="l">' + esc(fmtTime(e.Timestamp)) + '</td><td class="l">' + esc(lbl) + '</td>' +
+          '<td class="num">' + wv(e.Lb, e.Stale) + '</td><td class="l">' + esc(e.Label || '') + '</td>' +
+          '<td class="l">' + esc(e.Operator || '') + '</td></tr>';
+      }).join('') + '</tbody></table>';
+  }
+
+  return html;
+}
+
 function rpScaleWeightsHtml(series, wo){
   var withF = series.filter(function(r){
     return r.Footage !== null && r.Footage !== undefined && r.Footage !== '' &&
@@ -6166,6 +6475,7 @@ function rpSectionDetailHtml(data, sec){
         (checks.length ? checksTableHtml(checks) + rpThicknessPointsHtml(sec, checks)
                        : '<p class="muted">No thickness checks recorded.</p>')
       : '') +
+    rpScaleConsumptionHtml(data, sec) +
     rpScaleWeightsHtml(series, wo) +
     (material.length ? '<h3 style="margin-top:14px">Material usage</h3>' + materialSummaryHtml(material) + materialTableHtml(material) : '') +
     '<h3 style="margin-top:14px">Notes</h3>' + rpNotesHtml(data.notes || [], sec) +
@@ -6229,6 +6539,27 @@ function renderReport(){
     openTagFor(pipe.PipeCode, {view: 'reports', label: 'Back to report'});
   });
   E('rpPrintBtn').addEventListener('click', printReport);
+
+  qsa('[data-markweight]', root).forEach(function(b){
+    b.addEventListener('click', function(){
+      var section = b.dataset.markweight;
+      var label = prompt('Label for this weight (optional) — e.g. "before box change", "end of shift"', '');
+      if (label === null) return;
+      b.disabled = true;
+      apiPost('markScaleWeight', {pipeCode: pipe.PipeCode, section: section,
+                                  operator: getOperatorName(), label: (label||'').trim()})
+        .then(function(res){
+          var evts = (res && res.events) || [];
+          var got  = evts.filter(function(e){ return e.Lb !== null && e.Lb !== undefined && e.Lb !== ''; });
+          toast(got.length ? 'Saved: ' + got.map(function(e){ return e.Lb + ' lb'; }).join(', ')
+                           : 'Nothing saved — no scale was reporting', !got.length);
+        })
+        // Reload so the new row appears in the saved-weights table straight away.
+        .then(function(){ return loadReport(pipe.PipeCode); })
+        .catch(function(err){ toast(err.message, true); b.disabled = false; });
+    });
+  });
+
   bindVoidDecisions(root);
   // The report draws collapsible cards too. Without this its headings were inert: they
   // said "tap to open" and nothing happened.

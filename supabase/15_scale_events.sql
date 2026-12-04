@@ -1,0 +1,94 @@
+-- 15_scale_events.sql -- start/mark/end weight capture + gaylord segmentation (2026-12-04)
+--
+-- Builds on 14_scales.sql. Four things:
+--   1. material_usage.purge_weight  -- purged material, tracked SEPARATELY
+--   2. reel_scale_events            -- start / mark / end weight captures
+--   3. api_start_section            -- explicit Start, captures the start weight
+--   4. _scale_segments              -- peaks and troughs DERIVED from scale_samples
+--
+-- ---------------------------------------------------------------------------
+-- Why segmentation is derived rather than tracked live
+-- ---------------------------------------------------------------------------
+-- The floor agent stays dumb on purpose (see 14_scales.sql). A peak it held in
+-- memory would be lost the moment it restarted, and fixing the rule would mean
+-- a walk to the factory laptop. Derived from scale_samples at read time, the
+-- same history can be re-read with a better threshold tomorrow, and it works
+-- retroactively on reels that already ran.
+--
+-- ---------------------------------------------------------------------------
+-- Why Consumed is FIRST minus trough, not PEAK minus trough
+-- ---------------------------------------------------------------------------
+-- This was asked for as peak-minus-trough. Real history says that number lies.
+-- Feed A9WAOR3ZA, 2026-12-02 22:53 to 2026-12-04 13:00, stationary box:
+--
+--     984 lb  ->  1198 lb   over ~40 hours, smooth, ~5 lb/h, no plateau
+--     then a cliff to 137.5 lb when the box was lifted off
+--
+-- Nothing was consumed in that window; the platform gained 214 lb on its own.
+-- peak-minus-trough reads 1060 lb consumed where the honest figure is 846 -- a
+-- 25% overstatement produced entirely by a drifting load cell.
+--
+-- So Consumed measures from where each segment BEGAN down to its low point.
+-- PeakConsumed keeps the literal peak-minus-trough, and Drift reports how far
+-- the platform climbed above its own starting weight. On a sound scale all
+-- three agree. They part company only when something is wrong -- which is
+-- exactly when you want to be told, not have it folded into a yield figure.
+--
+-- ---------------------------------------------------------------------------
+-- Why the box-change threshold is 400 lb
+-- ---------------------------------------------------------------------------
+-- A person standing on the scale is ~200 lb. At 50 lb that reads as a new
+-- gaylord and splits one box into two, inventing a consumption figure out of
+-- nothing. 400 lb is below a real gaylord and above anything that can lean on
+-- the platform. Stored in settings as scale_box_jump_lb, tunable without a
+-- deploy. The test is a STEP between consecutive samples, never a cumulative
+-- rise -- which is what keeps slow drift from registering as a box change.
+--
+-- ---------------------------------------------------------------------------
+-- Why purge is not subtracted from used weight
+-- ---------------------------------------------------------------------------
+-- The floor's call: purging happens before the box reaches the scale, so that
+-- material was never weighed in. Subtracting it would double-count the loss.
+-- If that ever changes -- if purging starts happening from a box already on the
+-- scale -- then purge IS inside (start - end) and this decision flips.
+
+-- ---------------------------------------------------------------------------
+-- APPLIED 2026-12-04 as these named migrations on mkgbaprutwznmvegpqak:
+--   material_purge_weight          purge_weight column, _material_json,
+--                                  api_add_material_usage (DROPPED the old
+--                                  8-arg signature first -- a sibling overload
+--                                  breaks every PostgREST call with
+--                                  "function is not unique")
+--   material_purge_weight_default  p_purge_weight DEFAULT NULL, so the
+--                                  already-deployed page's 8-argument call
+--                                  still resolves and the two halves can ship
+--                                  in either order
+--   reel_scale_events              table, _scale_event_json, _scale_snapshot,
+--                                  scale_box_jump_lb setting
+--   scale_start_mark_end_rpcs      api_start_section, api_mark_scale_weight,
+--                                  api_set_section_status (rewritten whole to
+--                                  snapshot on Complete -- CREATE OR REPLACE
+--                                  drops the search_path setting, so every
+--                                  rewrite re-pins it)
+--   scale_segments_derivation      first cut of _scale_segments
+--   scale_segments_drift_aware     replaced it once the drift above showed up
+--   get_pipe_scale_payload         api_get_pipe returns scaleEvents +
+--                                  scaleSegments
+--
+-- The live database is the source of truth. Pull a current definition with
+-- pg_get_functiondef() rather than trusting a copy here.
+--
+-- Verified when applied:
+--   every api_* and _* function still has search_path pinned  (0 unpinned)
+--   no api_* function has more than one overload               (0 duplicates)
+--   api_add_material_usage resolves with 8 args AND with 9
+--   _scale_snapshot against a scale 1,964 s stale recorded lb = NULL with
+--     stale = true and age_s = 1964 -- NOT the last known 56 lb
+--   _scale_segments on a flat feed: 1 segment, 0 box changes, 0 drift
+--   segmentation against a synthetic 3-box run with a 200 lb person standing
+--     on the scale mid-box: 2 box changes found (not 3), Consumed correct at
+--     850 lb where PeakConsumed was inflated to 900, Drift flagged the 50
+--   report rendering: 3% of 1500 lb -> 45 lb, base 97% -> 1455 lb (sums to
+--     1500), yield 1.5 lb/ft, both drift flags fired, a stale mark printed
+--     "no weight" rather than a number
+-- ---------------------------------------------------------------------------
