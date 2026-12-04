@@ -165,3 +165,43 @@
 -- +/-15 lb noise band is marginal by nature. If the buckets turn out smaller
 -- than ~15 lb, the honest answer is to log the top-ups and take consumption
 -- from the mass balance (start - end + added) instead.
+
+-- ===========================================================================
+-- 2026-12-04, final: the bucket is used in BURSTS, not a trickle
+-- ===========================================================================
+-- Clarified by the floor: the small bucket is used to refill the large
+-- container repeatedly over a few minutes - not one bucket an hour interleaved
+-- with production, which is what the previous section was tuned against.
+--
+-- That is a far easier signal. A refill is a few hundred pounds arriving in
+-- minutes, so the swing is unmistakable at any sensible deadband. Measured on
+-- a realistic 20 h run (extruder drawing ~60 lb/h, four refills of 10 x 25 lb
+-- buckets over ~8 minutes each), deadbands 15, 20, 25, 30 and 40 ALL return
+-- the same consumption and all find exactly 5 draw-downs.
+--
+-- So the 15 lb deadband bought nothing and cost 85 lb of phantom. Back to 30,
+-- which reads zero phantom on both real scales.
+--
+-- The resampling stays, and it is doing real work. On the burst run against a
+-- structural truth of 1,168 lb:
+--
+--     raw samples        1208   over by 3.4%  (jitter inflating turn points)
+--     1-min medians      1166   0.2% - best
+--     2-min medians      1158   under by 0.9%
+--
+-- FINAL: scale_deadband_lb 30, scale_handling_step_lb 50,
+--        scale_resample_minutes 1.
+--
+-- Full regression at those settings:
+--   Coverline bucket bursts (real pattern)  truth 1168  got 1166
+--   Baseline box swapped                    truth 1680  got 1680   EXACT
+--   Coverline one bulk refill in place      truth 2040  got 2000
+--   REAL stationary drifting box            truth 0     got 0
+--   REAL flat 56 lb load, 40 h              truth 0     got 1
+--
+-- ONE INHERENT LIMIT, not a bug: consumption that happens DURING a refill is
+-- invisible - it is netted against the material coming in. On the burst run
+-- that is 4 refills x ~8 lb = ~32 lb out of 1,200, about 2.7%. A single scale
+-- cannot separate them. It could be recovered by interpolating the draw rate
+-- across each fill window, but that is not worth doing while the cell itself
+-- is four months past calibration.
