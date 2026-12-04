@@ -6367,6 +6367,7 @@ function rpScaleConsumptionHtml(data, sec){
       (r.Material ? ' &middot; ' + esc(r.Material) : '') +
       (r.Lot ? ' &middot; lot ' + esc(r.Lot) : '') +
       (r.Draws ? ' &middot; ' + r.Draws + ' draw-down' + (r.Draws===1?'':'s') : '') +
+      (r.HandRefills ? ' &middot; ' + r.HandRefills + ' hand refill' + (r.HandRefills===1?'':'s') : '') +
       '</div>';
 
     html += '<div class="kpis">' +
@@ -6417,11 +6418,19 @@ function rpScaleConsumptionHtml(data, sec){
       // One row per cycle. A draw-down's Start IS the high point and its End IS
       // the low point before a refill — which is the same answer whether the box
       // was swapped out or topped up where it stood.
+      /* "Box on" and "Refilled by hand" are different events on the floor and
+       * now read differently here. Baseline swaps the whole gaylord, which the
+       * scale sees as a cliff; Coverline scoops into the box where it stands
+       * with a ~14 lb bucket, which leaves a staircase of part-weights. Calling
+       * a scooping session "Box on" on a line where boxes are never swapped sent
+       * whoever read this page looking for a forklift that never came. */
       var KIND = {
-        draw:            {t:'Drawn down',  c:''},
-        fill:            {t:'Refilled',    c:'muted'},
-        handling_add:    {t:'Box on',      c:'muted'},
-        handling_remove: {t:'Box off',     c:'muted'}
+        draw:            {t:'Drawn down',       c:''},
+        fill:            {t:'Refilled',         c:'muted'},
+        hand_add:        {t:'Refilled by hand', c:'muted'},
+        hand_remove:     {t:'Scooped out',      c:'muted'},
+        handling_add:    {t:'Box on',           c:'muted'},
+        handling_remove: {t:'Box off',          c:'muted'}
       };
       var segRows = (f.Cycles || []).map(function(s){
         var k = KIND[s.Kind] || {t: s.Kind, c:''};

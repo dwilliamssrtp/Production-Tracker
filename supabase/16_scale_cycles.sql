@@ -205,3 +205,84 @@
 -- cannot separate them. It could be recovered by interpolating the draw rate
 -- across each fill window, but that is not worth doing while the cell itself
 -- is four months past calibration.
+
+-- ===========================================================================
+-- 2026-12-04, later still: THE BUCKET IS 14 lb AND DUMPED EVERY ~5 SECONDS
+-- ===========================================================================
+-- The floor: a ~14 lb scoop, emptied from one box into another about every
+-- five seconds. Everything above assumed the buckets arrive slowly enough to
+-- interleave with production. They do not.
+--
+-- This killed the premise the handling-step rule was built on. The series is
+-- filtered to STABLE samples, and while they are pouring the platform never
+-- settles -- so a 40-second scooping burst appears as ONE +107 lb stable step
+-- and trips the 50 lb "only a forklift can do this" threshold. Every scoop
+-- refill was being published as "Box on", on the one line where boxes are
+-- never swapped.
+--
+-- A REAL refill is in the history, 2026-12-04 15:48-16:19 on A9WAOR3ZA, and it
+-- is what fixed this. The discarded UNSTABLE samples carry the answer. For every
+-- stable-to-stable move of 50 lb or more in the last 7 days:
+--
+--   forklift lifted the box off    -1047.5 lb    0 samples inside the gap
+--   hand refill (six chunks)       +89..+125     3-10 samples inside, a monotone
+--                                                staircase of 5-20 lb treads
+--
+-- A cliff has nothing inside it. A person with a bucket leaves a footprint per
+-- scoop. Zero against three-to-ten is not a threshold needing tuning.
+--
+--   scale_hand_min_samples = 3      samples inside => hand, not handling
+--   scale_refill_gap_minutes = 3    chunks closer than this are ONE refill
+--
+-- 3 minutes is safe by an order of magnitude: gaps within a session measured
+-- 13-55 s, the gap between the two sessions was 18 minutes.
+--
+-- Coalescing also fixed a REAL BUG. A break was a hard cut in the hysteresis, so
+-- whatever micro-move preceded it was closed and reported REGARDLESS of the
+-- deadband. The operator's own 6.5 lb wobble between two scoops was published as
+-- a draw-down. Sub-deadband cycles closed by a break are now dropped, and samples
+-- swallowed by a refill window never reach the hysteresis at all.
+--
+-- Before, on that real window: 8 rows, 5 of them "Box on", plus phantom draws of
+-- 6.5 and 4 lb. After, 4 rows that say what actually happened:
+--
+--   Box off            1185  -> 137.5   1047.5   14:43 -> 14:48
+--   Refilled by hand    141  -> 561      420     15:48 -> 15:57
+--   Refilled by hand    562  -> 852      290     16:15 -> 16:18
+--   Drawn down          852  -> 788       64     16:18 -> 16:44
+--
+--   mass balance 141 - 788 + 710 = 63 against 64 reported. 1 lb.
+--
+-- APPLIED as: scale_cycles_hand_refill, scale_segments_hand_refill
+--   DROPPED the 6-arg _scale_cycles first -- two signatures of one name is an
+--   ambiguity waiting to happen, and _scale_segments now passes all eight.
+--   New kinds hand_add / hand_remove fold into Added / Removed, and a
+--   HandRefills count rides alongside Draws.
+--
+-- Full regression at deadband 30 / handling 50 / resample 1 / hand 3 / gap 3,
+-- with the synthetic refills modelled the way the real ones look (unstable
+-- samples ~5 s apart during the pour, one stable reading once it settles):
+--
+--   A Baseline box swap, forklift   truth 1680/1030/140   got 1678.6/1030/142
+--                                   2 forklift events, 0 hand refills
+--   B Coverline 14 lb bursts        truth  600/560        got  618.2/561.4
+--                                   4 hand refills found, 0 forklift
+--   C REAL drifting box, unmoved    truth 0 consumed      got 0
+--                                   its 206 lb climb still lands as a SLOW fill
+--                                   over 37.6 h, not a refill. Drift must never
+--                                   be able to masquerade as somebody pouring.
+--   D REAL flat 56 lb, 40 h         truth 0               got 1
+--   E REAL swap + 2 hand refills    truth 64/710/1047.5   got 64/710/1047.5 EXACT
+--
+--   0 zero-amount rows (a reversal at the first point used to emit a 984 -> 984
+--     draw of 0 lb), 0 unpinned search_path, 0 api_* overloads, 0 SYNTH rows left
+--
+-- STILL TRUE, and now the main limit: consumption DURING a refill is invisible,
+-- netted against the material going in. The window is 40-90 s per refill, so at
+-- a ~145 lb/h draw that is ~2-4 lb each -- smaller than before, because the
+-- bursts are short. Not worth recovering while the cell is past calibration.
+--
+-- UNRESOLVED, worth a look on the floor: between 15:57:25 and 16:15:01 the box
+-- sat at 562 lb DEAD FLAT for 18 minutes -- 36 consecutive samples, not a pound
+-- moved. Either the line was stopped, or that box was not feeding the extruder
+-- at the time. Real production cannot read zero for 18 minutes.
