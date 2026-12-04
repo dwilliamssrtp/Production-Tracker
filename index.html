@@ -2211,7 +2211,22 @@ function scaleLabel(key){
 function scalesFieldsHtml(section, wo){
   if (STATE.scales === null) return '<p class="muted">Loading scales&hellip;</p>';
   var mine = STATE.scales.filter(function(s){ return s.Active && s.Section === section; });
-  if (!mine.length) return '';
+  /* Rendering nothing here cost a reel. Coverline's scale was switched off in
+   * Admin, so this card vanished silently — no checkbox, no hint that weighing
+   * existed at all. The job was then started with no scale ticked, so no start
+   * weight was captured and the report had no consumption block, with nothing
+   * anywhere saying why. Say it instead of hiding it. */
+  if (!mine.length){
+    var off = STATE.scales.filter(function(s){ return !s.Active && s.Section === section; });
+    if (!off.length) return '';
+    return '<div class="fld" style="margin-top:14px"><label>Floor scales</label></div>' +
+      '<p class="suspect" style="margin:0 0 6px">' +
+      off.map(function(s){ return esc(s.Label); }).join(', ') +
+      (off.length === 1 ? ' is' : ' are') + ' switched off, so ' + esc(section) +
+      ' cannot record weights on this job — no start weight, and no consumption on the ' +
+      'report. Turn ' + (off.length === 1 ? 'it' : 'them') + ' back on in ' +
+      '<b>Admin &rarr; Floor scales</b>, then tick the scale here.</p>';
+  }
 
   var dl = '<datalist id="dl_scaleMat">' +
     (STATE.scaleMaterials || []).map(function(m){ return '<option value="'+esc(m)+'">'; }).join('') +
@@ -6331,7 +6346,20 @@ function rpMeasureBlockHtml(series, label, tt, problems){
 function rpScaleConsumptionHtml(data, sec){
   var segs = (data.scaleSegments || {})[sec] || {};
   var keys = Object.keys(segs);
-  if (!keys.length) return '';
+  /* The other half of the same silence. A scale that exists and is switched on
+   * but was never TICKED on this work order produces no segments, so this whole
+   * block used to disappear and the report simply looked like a reel that was
+   * never weighed. Name the reason where the figures should have been. */
+  if (!keys.length){
+    var avail = (STATE.scales || []).filter(function(s){ return s.Active && s.Section === sec; });
+    if (!avail.length) return '';
+    return '<h3 style="margin-top:16px">Material consumed this reel</h3>' +
+      '<p class="suspect" style="margin:4px 0 0;font-size:11px">No scale was ticked for ' +
+      esc(sec) + ' on work order <b>' + esc(data.pipe && data.pipe.WorkOrderCode || '') + '</b>, ' +
+      'so nothing was weighed on this reel — there is no start weight and no consumption to ' +
+      'report. ' + avail.map(function(s){ return esc(s.Label); }).join(', ') +
+      ' can be ticked on the work order; weights are only recorded from the moment it is.</p>';
+  }
 
   var pipe   = data.pipe || {};
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
