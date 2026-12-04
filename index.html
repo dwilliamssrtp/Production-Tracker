@@ -727,6 +727,12 @@ function supaRoute(action, a){
     case 'markScaleWeight': return ['api_mark_scale_weight', {
       p_token: t, p_pipe_code: a.pipeCode, p_section: a.section,
       p_operator: a.operator || '', p_label: a.label || ''}];
+    /* Undoing a Start pressed too early. Deliberately NOT resetSection, which
+     * deletes every reading, thickness check and material row in the section.
+     * This clears only the start marker and the weights taken with it, so Start
+     * can be pressed again at the right moment. */
+    case 'unstartSection': return ['api_unstart_section', {
+      p_token: t, p_pipe_code: a.pipeCode, p_section: a.section}];
     case 'addProblemReport': return ['api_add_problem_report', {
       p_token: t, p_pipe_code: a.pipeCode, p_section: a.section || '', p_operator: a.operator || '',
       p_footage_marker: supaNum(a.footageMarker), p_description: a.description, p_timestamp: a.timestamp}];
@@ -3213,6 +3219,12 @@ function viewOperator(){
       (status === 'Not started' ? '<button class="btn pri sm" id="startSectionBtn">Start '+sec+' production</button>' : '') +
       (sectionHasScales(sec) && status !== 'Complete'
         ? ' <button class="btn sm" id="markWeightBtn">Save weight now</button>' : '') +
+      /* For the mis-click: Start pressed before the line was actually running.
+       * Controller only, and only while the section is still in progress —
+       * undoing the start of a finished section would leave it complete with no
+       * clock. Readings are never touched by this. */
+      (isAdmin() && status === 'In progress'
+        ? ' <button class="btn sm danger" id="unstartSectionBtn">Undo start</button>' : '') +
       (status!=='Complete' ? ' <button class="btn sm" id="showCompleteBtn">Mark '+sec+' complete</button>' :
         '<span class="ok">Completed '+fmtTime(pipe[prefix+'_CompletedAt'])+(pipe[prefix+'_ActualLength']!=='' ? ' &middot; '+pipe[prefix+'_ActualLength']+' ft' : '')+'</span>') +
     '</div>' +
@@ -4143,6 +4155,38 @@ function bindOperator(){
       .catch(function(err){ toast(err.message, true); markBtn.disabled = false; });
   });
 
+  /* Undo start. The dialog names the start weight that is about to be thrown
+   * away and the number of readings that are NOT — the whole point of this
+   * button over Reset is that the measurements survive, and the controller
+   * should be able to see that before pressing it. */
+  var unstartBtn = E('unstartSectionBtn');
+  if (unstartBtn) unstartBtn.addEventListener('click', function(){
+    var starts = scaleEventsFor(sec, 'start');
+    var weights = starts.map(function(e){
+      return scaleLabel(e.ScaleKey) + ' ' +
+        ((e.Lb === null || e.Lb === undefined || e.Lb === '') ? 'no weight' : e.Lb + ' lb');
+    }).join(', ');
+    var kept = STATE.readings.filter(function(r){ return r.Section===sec && !isVoid(r); }).length;
+
+    if (!confirm('Undo the start of ' + sec + ' on reel ' + STATE.pipeCode + '?\n\n' +
+      'This puts the section back to Not started so Start can be pressed again at the\n' +
+      'right moment. Use it when Start was pressed too early.\n\n' +
+      'Discarded: ' + (weights ? 'the start weight (' + weights + ')' : 'nothing — no start weight was captured') + '\n' +
+      'Kept: ' + kept + ' reading' + (kept === 1 ? '' : 's') + ', and every thickness check, material row and photo.\n\n' +
+      'A note is written on the reel recording this.')) return;
+
+    unstartBtn.disabled = true;
+    apiSave('unstartSection', {pipeCode: STATE.pipeCode, section: sec})
+      .then(function(res){
+        var lost = res && res.startWeightDiscarded;
+        toast(sec + ' is back to Not started' +
+          (lost ? ' — start weight ' + lost + ' discarded' : '') +
+          ' — press Start when the line is actually running');
+      })
+      .then(function(){ render(); })
+      .catch(function(err){ toast(err.message, true); unstartBtn.disabled = false; });
+  });
+
   var showBtn = E('showCompleteBtn');
   if (showBtn) showBtn.addEventListener('click', function(){ E('completeForm').style.display = 'flex'; showBtn.parentElement.style.display = 'none'; });
   var cancelBtn = E('cancelCompleteBtn');
@@ -4942,6 +4986,45 @@ function renderPipeDetail(){
  * It asks for the reel code to be retyped, the same shape as permanently deleting a work
  * order, because it is the same kind of irreversible.
  */
+/* The mis-click, which is not the same problem as a reel that was never run.
+ *
+ * Start is pressed to capture the weight on the scales at the moment production
+ * actually begins. Pressed ten minutes early — or on the wrong reel — the start
+ * weight is simply from the wrong moment, and every consumption figure for the
+ * section is measured from it. Reset would fix that by deleting the readings
+ * too, which is a far bigger hammer than the mistake deserves.
+ *
+ * So this is its own card, above the red one and not red itself: it clears the
+ * start marker and the weights taken with it, nothing else, and the section goes
+ * back to Not started so Start can be pressed again at the right moment. It
+ * does not ask for the reel code, because no measurement is lost. It does write
+ * a note on the reel — a start weight is a recorded number, and nothing in this
+ * tracker removes one silently.
+ */
+function undoStartCardHtml(sec, status, starts, secCount){
+  if (status !== 'In progress') return '';
+
+  var weights = starts.map(function(e){
+    return esc(scaleLabel(e.ScaleKey)) + ' <b>' +
+      ((e.Lb === null || e.Lb === undefined || e.Lb === '') ? 'no weight' : esc(String(e.Lb)) + ' lb') + '</b>';
+  }).join(', ');
+
+  return '<section class="card">' +
+    '<h2>Start pressed too early?</h2>' +
+    '<p class="muted" style="margin-top:0">Puts <b>'+esc(sec)+'</b> back to Not started so Start can be pressed ' +
+      'again at the moment the line is really running. ' +
+      (weights ? 'The start weight recorded now (' + weights + ') is discarded. '
+               : 'No start weight was captured, so there is nothing to discard. ') +
+      '<b>Nothing else is deleted</b> &mdash; readings, thickness checks, material rows and photos all stay. ' +
+      'A note is written on the reel recording the undo.</p>' +
+    '<div class="row" style="margin-top:10px;align-items:center">' +
+      '<button class="btn sm" id="usSectionBtn">Undo the start of '+esc(sec)+'</button>' +
+      '<span class="muted" style="font-size:10px">'+secCount+' '+(secCount===1?'entry':'entries')+' in ' +
+        esc(sec)+' will be kept</span>' +
+    '</div>' +
+  '</section>';
+}
+
 function resetCardHtml(pipe, sec, data){
   if (!isAdmin()) return '';
 
@@ -4959,7 +5042,14 @@ function resetCardHtml(pipe, sec, data){
   }, 0);
   var total = counts.readings + counts.thicknessChecks + counts.materialUsage + counts.extruderRuns;
 
-  return '<section class="card" style="border-color:var(--crit)">' +
+  var pfx    = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
+  var secSt  = pipe[pfx+'_Status'];
+  var sStart = (data.scaleEvents||[]).filter(function(e){
+    return e.Section === sec && e.Kind === 'start'; });
+
+  return undoStartCardHtml(sec, secSt, sStart, secCount) +
+
+  '<section class="card" style="border-color:var(--crit)">' +
     '<h2>Reset this reel</h2>' +
     '<p class="muted" style="margin-top:0">Deletes measurements outright and puts the section back to Not started &mdash; ' +
       'clearing the timer, the progress bar and the recorded length. Use it for a reel that was never really run. ' +
@@ -4987,6 +5077,22 @@ function resetCardHtml(pipe, sec, data){
 }
 
 function bindResetCard(pipe){
+  var usBtn = E('usSectionBtn');
+  if (usBtn) usBtn.addEventListener('click', function(){
+    var sec = STATE.pdSection;
+    if (!confirm('Undo the start of ' + sec + ' on reel ' + pipe.PipeCode + '?\n\n' +
+      'The section goes back to Not started and the start weight is discarded.\n' +
+      'No readings, thickness checks, material rows or photos are deleted.')) return;
+    usBtn.disabled = true;
+    apiPost('unstartSection', {pipeCode: pipe.PipeCode, section: sec})
+      .then(function(res){
+        var lost = res && res.startWeightDiscarded;
+        toast(sec + ' is back to Not started' + (lost ? ' — start weight ' + lost + ' discarded' : ''));
+        loadPipeDetail(pipe.PipeCode);
+      })
+      .catch(function(err){ toast(err.message, true); usBtn.disabled = false; });
+  });
+
   var secBtn = E('rsSectionBtn'), pipeBtn = E('rsPipeBtn');
   if (!secBtn || !pipeBtn) return;
 

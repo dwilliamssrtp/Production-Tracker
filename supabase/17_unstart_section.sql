@@ -1,0 +1,91 @@
+-- 17_unstart_section.sql -- undoing a Start pressed too early (2026-12-04)
+--
+-- ---------------------------------------------------------------------------
+-- Why this is not api_reset_section
+-- ---------------------------------------------------------------------------
+-- Reset already existed and is the right tool for a reel that was never really
+-- run: a demo, a training session, a reel someone logged against by mistake.
+-- _reset_section_rows DELETES every reading, thickness check, material usage
+-- row, downtime event and extruder run in the section.
+--
+-- The mis-click is a different problem. Start is pressed to capture the weight
+-- on the scales at the moment production actually begins, and every consumption
+-- figure in the section is measured from that number. Pressed ten minutes early
+-- the number is simply from the wrong moment. Fixing that by deleting the shift's
+-- measurements is a far bigger hammer than the mistake deserves -- and an admin
+-- who only has the big hammer will either use it and lose data, or not use it
+-- and leave a wrong start weight in the record.
+--
+-- api_unstart_section clears ONLY:
+--   the section's status, started_at, completed_at, actual_length
+--   its reel_scale_events rows of kind 'start' and 'end'
+--
+-- Everything else is left exactly where it is. The section returns to
+-- 'Not started', which is what re-enables the Start button, and pressing Start
+-- again captures a fresh start weight.
+--
+-- ---------------------------------------------------------------------------
+-- Guards, and why each one is there
+-- ---------------------------------------------------------------------------
+--   Admin only                 a start weight is a recorded number
+--   section must not be
+--     'Not started'            nothing to undo; saying so beats a silent no-op
+--   section must not be
+--     'Complete'               undoing the start of a finished section leaves it
+--                              complete with no clock and no start weight. That
+--                              is a different decision: reopen it first, which
+--                              is already a separate deliberate action
+--   unknown section rejected   _prefix returns null rather than building a
+--                              nonsense column name
+--
+-- No confirm-code is required, unlike reset, because no measurement is lost.
+-- An audit note IS written on the reel, naming the start time and the exact
+-- start weight discarded, and stating how many readings were left untouched.
+-- Nothing in this tracker removes a recorded number silently.
+--
+-- ---------------------------------------------------------------------------
+-- A BUG THIS ALSO FIXES
+-- ---------------------------------------------------------------------------
+-- _reset_section_rows was written before reel_scale_events existed, so a full
+-- reset left the section's start and end weights behind. A reel re-run after a
+-- reset would then have had its consumption measured from a window belonging to
+-- the run that was deleted. It now clears them and reports scaleWeights in its
+-- result JSON alongside the other counts.
+
+-- ---------------------------------------------------------------------------
+-- APPLIED 2026-12-04 as these named migrations on mkgbaprutwznmvegpqak:
+--   unstart_section      api_unstart_section + the _reset_section_rows fix
+--   unstart_section_fix  acct.display_name does not exist on accounts (the
+--                        column is `name`) -- a plpgsql record field error that
+--                        only shows at RUN time, never at create time. Also
+--                        added the _recompute_reel_summary / _touch_pipe calls
+--                        that api_reset_section makes, so the reel summary and
+--                        the live-refresh stamp are not left stale.
+--
+-- Verified on the live database against a throwaway reel ZZTEST-UNSTART:
+--   start -> 1 reading -> 1 start event -> unstart
+--     cv_status      'In progress' -> 'Not started'
+--     cv_started_at  cleared, cv_actual_length cleared
+--     scale events   1 -> 0
+--     readings       1 -> 1            (KEPT, the whole point)
+--     note written:  "Start undone by the controller. Production had been
+--                     marked started at ... UTC. Start weight discarded:
+--                     <scale> 1234 lb. 1 measurement(s) in this section were
+--                     left untouched."
+--   guards, each raised:
+--     not started -> 'Coverline has not been started on this reel'
+--     complete    -> 'Coverline is marked complete. Reopen it before ...'
+--     bad section -> 'Unknown section: Nonsense'
+--     bad token   -> 'auth'
+--     non-Admin   -> 'Your login is not allowed to do that'
+--   _reset_section_rows now returns scaleWeights 1 and leaves 0 events, 0 readings
+--   0 functions without a pinned search_path, 0 api_* overloads
+--   test reel, note, events, readings and both test tokens deleted (verified 0)
+--
+-- Front end: two entry points, both controller-only.
+--   the section status strip  "Undo start", next to Save weight now, only while
+--                             the section is In progress
+--   the pipe-detail page      its own card ABOVE the red reset card and not red
+--                             itself, naming the weight to be discarded and the
+--                             entry count that will be kept
+-- ---------------------------------------------------------------------------
