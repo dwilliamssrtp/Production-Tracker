@@ -6212,15 +6212,15 @@ function rpMeasureBlockHtml(series, label, tt, problems){
 /* ===================== WHAT THE REEL ACTUALLY ATE =====================
  *
  * The figure everyone wants is one number per material: how much went into this
- * reel. It is built from the gaylord segments derived in _scale_segments, which
- * is why the maths lives in the database and only the presentation lives here.
+ * reel. The maths lives in _scale_cycles; only the presentation is here.
  *
- * Two consumption figures are shown deliberately. Consumed measures from where
- * each segment began down to its low point. PeakConsumed measures from the
- * highest reading seen. On a sound scale they are the same number. They part
- * company only when the platform climbed above its own starting weight — drift,
- * a tare, or somebody leaning on it — and when that happens you want to see it,
- * not have it quietly inflate a yield figure.
+ * Baseline swaps a whole box, Coverline tops the same box up in place, so there
+ * is no step to detect there. Both come out as the same thing: every confirmed
+ * FALL is the extruder eating, every RISE is material going in, and a single
+ * jump bigger than a sample can physically account for is a forklift, not an
+ * extruder. Measured on a motionless 1,000 lb box, counting every up and down
+ * tick reports 2,758 lb consumed, so a move only counts once it has reversed by
+ * more than the deadband.
  */
 function rpScaleConsumptionHtml(data, sec){
   var segs = (data.scaleSegments || {})[sec] || {};
@@ -6254,12 +6254,13 @@ function rpScaleConsumptionHtml(data, sec){
 
   keys.forEach(function(k){
     var r = segs[k] || {};
-    var consumed = num(r.Consumed), peak = num(r.PeakConsumed), drift = num(r.Drift);
+    var consumed = num(r.Consumed), added = num(r.Added),
+        removed  = num(r.Removed),  slow  = num(r.SlowRise);
 
     html += '<div class="muted" style="margin:12px 0 4px"><b>' + esc(r.Label || k) + '</b>' +
       (r.Material ? ' &middot; ' + esc(r.Material) : '') +
       (r.Lot ? ' &middot; lot ' + esc(r.Lot) : '') +
-      (r.BoxChanges ? ' &middot; ' + r.BoxChanges + ' box change' + (r.BoxChanges===1?'':'s') : '') +
+      (r.Draws ? ' &middot; ' + r.Draws + ' draw-down' + (r.Draws===1?'':'s') : '') +
       '</div>';
 
     html += '<div class="kpis">' +
@@ -6269,19 +6270,21 @@ function rpScaleConsumptionHtml(data, sec){
       '<div class="kpi"><b>End weight</b><span>' +
         (r.End ? wv(r.End.Lb, r.End.Stale) : '<span class="muted">still running</span>') + '</span>' +
         (r.End ? '<i>' + esc(fmtTime(r.End.At)) + '</i>' : '') + '</div>' +
-      '<div class="kpi"><b>Consumed</b><span>' + (consumed === null ? '&mdash;' : round4(consumed) + ' lb') + '</span></div>' +
+      '<div class="kpi"><b>Consumed</b><span>' + (consumed === null ? '&mdash;' : round4(consumed) + ' lb') + '</span><i>what the extruder ate</i></div>' +
+      (added ? '<div class="kpi"><b>Added</b><span>' + round4(added) + ' lb</span><i>refilled during the run</i></div>' : '') +
+      (removed ? '<div class="kpi"><b>Taken off</b><span>' + round4(removed) + ' lb</span><i>left on the box, not used</i></div>' : '') +
       (ft ? '<div class="kpi"><b>Yield</b><span>' + (consumed === null ? '&mdash;' : round4(consumed/ft)) + '</span><i>lb/ft over ' + round4(ft) + ' ft</i></div>' : '') +
       '</div>';
 
     // Named loudly rather than footnoted. A drifting load cell is the one fault
     // that makes every number on this page look perfectly reasonable and be wrong.
-    if (drift !== null && drift > 0){
+    // A pour takes minutes; a rise spread over hours is the platform, not material.
+    if (slow !== null && slow > 0){
       html += '<p class="suspect" style="margin:6px 0 0;font-size:11px">' +
-        'This scale climbed ' + round4(drift) + ' lb above its own starting weight during the run. ' +
-        'Material cannot gain weight, so that is drift, a tare, or something resting on the platform. ' +
-        'Measured from the peak instead, consumption would read ' + (peak===null?'&mdash;':round4(peak)) +
-        ' lb &mdash; the ' + round4(consumed === null || peak === null ? 0 : peak - consumed) +
-        ' lb difference is not material. Have the cell checked before trusting this figure.</p>';
+        round4(slow) + ' lb of the weight gained here crept up over hours rather than arriving ' +
+        'when somebody poured it. Material does not behave that way, so that is drift, a tare, or ' +
+        'something resting on the platform. It is kept out of the consumed figure, but a cell that ' +
+        'drifts upward is probably wrong on the way down too. Have it checked.</p>';
     }
 
     // Coverline blends: the split is arithmetic from the recipe, not a
@@ -6305,20 +6308,29 @@ function rpScaleConsumptionHtml(data, sec){
     }
 
     (r.Feeds || []).forEach(function(f){
-      var segRows = (f.Segments || []).map(function(s){
-        var flags = [];
-        if (num(s.Drift) > 0) flags.push('<span class="suspect">+' + round4(num(s.Drift)) + ' lb climb</span>');
-        if (s.Rising) flags.push('<span class="suspect">ended heavier</span>');
-        return '<tr><td>' + s.N + '</td><td class="l">' + esc(fmtTime(s.From)) + '</td><td class="l">' + esc(fmtTime(s.To)) + '</td>' +
-          '<td class="num">' + round4(num(s.First)) + '</td><td class="num">' + round4(num(s.Peak)) + '</td>' +
-          '<td class="num">' + round4(num(s.Trough)) + '</td><td class="num"><b>' + round4(num(s.Consumed)) + '</b></td>' +
-          '<td>' + flags.join(' ') + '</td></tr>';
+      // One row per cycle. A draw-down's Start IS the high point and its End IS
+      // the low point before a refill — which is the same answer whether the box
+      // was swapped out or topped up where it stood.
+      var KIND = {
+        draw:            {t:'Drawn down',  c:''},
+        fill:            {t:'Refilled',    c:'muted'},
+        handling_add:    {t:'Box on',      c:'muted'},
+        handling_remove: {t:'Box off',     c:'muted'}
+      };
+      var segRows = (f.Cycles || []).map(function(s){
+        var k = KIND[s.Kind] || {t: s.Kind, c:''};
+        var amt = round4(num(s.Amount));
+        return '<tr' + (k.c ? ' class="'+k.c+'"' : '') + '><td>' + s.Seq + '</td>' +
+          '<td class="l">' + k.t + (s.Slow ? ' <span class="suspect">(crept up over hours)</span>' : '') + '</td>' +
+          '<td class="l">' + esc(fmtTime(s.From)) + '</td><td class="l">' + esc(fmtTime(s.To)) + '</td>' +
+          '<td class="num">' + round4(num(s.Start)) + '</td><td class="num">' + round4(num(s.End)) + '</td>' +
+          '<td class="num">' + (s.Kind === 'draw' ? '<b>' + amt + '</b>' : amt) + '</td></tr>';
       }).join('');
       if (!segRows) return;
       html += '<div class="muted" style="margin:10px 0 4px;font-size:10px">' +
         esc(f.Label || f.Serial) + ' <span style="opacity:.6">' + esc(f.Serial) + '</span></div>' +
-        '<table class="tbl"><thead><tr><th>Box</th><th class="l">From</th><th class="l">To</th>' +
-        '<th>At start</th><th>Peak</th><th>Lowest</th><th>Consumed</th><th></th></tr></thead><tbody>' +
+        '<table class="tbl"><thead><tr><th>#</th><th class="l">What happened</th><th class="l">From</th><th class="l">To</th>' +
+        '<th>High</th><th>Low</th><th>lb</th></tr></thead><tbody>' +
         segRows + '</tbody></table>';
     });
   });

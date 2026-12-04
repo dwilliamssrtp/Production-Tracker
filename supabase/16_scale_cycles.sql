@@ -1,0 +1,98 @@
+-- 16_scale_cycles.sql -- consumption that works when the box is never removed (2026-12-04)
+--
+-- Supersedes the step-only segmentation in 15_scale_events.sql.
+--
+-- ---------------------------------------------------------------------------
+-- The problem
+-- ---------------------------------------------------------------------------
+-- Baseline swaps a whole gaylord: the old box comes off, a new one goes on, so
+-- a refill is a 400 lb step up and trivially detectable.
+--
+-- Coverline tops up the SAME box in place. The box never leaves the scale, so
+-- there is no step to find. Step detection sees one enormous segment and the
+-- consumption figure is simply wrong.
+--
+-- ---------------------------------------------------------------------------
+-- Why "just make it more sensitive" does not work
+-- ---------------------------------------------------------------------------
+-- Measured, not assumed. Summing every up-tick and down-tick:
+--
+--   A94RUT07A, motionless 55-56 lb load, 4,696 samples, ~40 h
+--     -> 19.5 lb phantom consumed.  Tolerable.
+--
+--   A9WAOR3ZA, motionless ~1,000 lb box, 4,928 samples, ~38 h
+--     -> 2,758 lb phantom consumed, 2,959 lb phantom added, 1,994 ticks,
+--        largest single tick 19 lb.
+--
+-- Noise scales with load. At gaylord weights the signal is buried. More
+-- sensitivity makes it catastrophically worse, not better.
+--
+-- ---------------------------------------------------------------------------
+-- What does work: hysteresis + a handling step
+-- ---------------------------------------------------------------------------
+--   1. A move only counts once it has REVERSED by more than scale_deadband_lb
+--      from its extreme. Below that it is jitter. This is hysteresis, not
+--      smoothing: the peak and trough reported are the true extremes, the
+--      deadband only decides WHEN a turn is real, so it costs no accuracy.
+--
+--   2. A single sample-to-sample step of scale_handling_step_lb or more is
+--      MATERIAL HANDLING, never consumption. An extruder cannot eat 50 lb in
+--      ~28 s (6,400 lb/hr). A forklift removes 140 lb instantly and a dumped
+--      bag adds 500 lb instantly.
+--
+-- Deadband calibration against the stationary 1,000 lb box (truth: 0 consumed):
+--
+--      1 lb -> 2,751      10 lb -> 284       25 lb -> 80
+--      5 lb -> 1,931      15 lb -> 150       30 lb -> 0   <-- chosen
+--                         20 lb -> 104       40 lb -> 0
+--
+-- 30 lb is where phantom consumption reaches exactly zero. Handling step is
+-- 50 lb because the largest jitter tick measured was 19 lb -- clear of noise,
+-- well under any real handling event.
+--
+-- A FIRST ATTEMPT CLASSIFIED FALLS BY WHERE THEY ENDED -- below an "empty
+-- platform" level meant a box had been lifted off. That threw away the whole
+-- box: a slow draw 1000 -> 160 followed by a lift to 20 is one continuous
+-- fall, so all 980 lb was written off as handling and the 840 lb actually
+-- consumed vanished. It measured 840 against a truth of 1680. The
+-- discriminator is not where a move ends, it is how fast it happens.
+--
+-- ---------------------------------------------------------------------------
+-- Drift, again
+-- ---------------------------------------------------------------------------
+-- A9WAOR3ZA climbs. Its 214 lb gain now lands in "added" rather than inflating
+-- consumption, which is correct but not harmless -- a cell that drifts up is
+-- probably wrong on the way down too. A rise spread over more than
+-- scale_slow_fill_hours is flagged: a pour takes minutes, drift takes hours.
+-- The report says so in plain words. CALIBRATION IS STILL OVERDUE (8/3/2026).
+
+-- ---------------------------------------------------------------------------
+-- APPLIED 2026-12-04 as these named migrations on mkgbaprutwznmvegpqak:
+--   scale_swings_hysteresis      first cut (aggregate only)
+--   scale_swings_handling_steps  v2 after the empty-platform rule was proved
+--                                wrong; adds the handling-step discriminator
+--   scale_cycles                 _scale_cycles -- one row per draw / fill /
+--                                handling_add / handling_remove
+--   scale_segments_from_cycles   _scale_segments rebuilt on _scale_cycles;
+--                                added scale_deadband_lb, scale_handling_step_lb,
+--                                scale_slow_fill_hours; DROPPED _scale_swings
+--                                and the now-unused scale_box_jump_lb setting
+--
+-- Verified when applied, against synthetic runs with +/-8 lb jitter on every
+-- sample and against real history:
+--
+--   Baseline box swap      truth 1680 consumed / 1030 added / 140 removed
+--                          got   1680          / 1030       / 140       EXACT
+--   Coverline refill in place
+--                          truth ~2040 consumed / ~1490 added
+--                          got    2040          /  1490    (0.5%, the jitter)
+--   Real drifting box, never moved      truth 0 consumed -> got 0
+--   Real flat 56 lb load, 40 h          truth 0 consumed -> got 1 lb
+--
+--   cycle rows for the Baseline swap read:
+--     draw 1000->160 (840) | box off 160->20 (140) | box on 20->1050 (1030)
+--     | draw 1050->210 (840)
+--
+--   0 functions without a pinned search_path, 0 api_* overloads
+--   synthetic SYNTH-% samples removed afterwards (verified 0 left)
+-- ---------------------------------------------------------------------------
