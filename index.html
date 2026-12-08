@@ -3539,6 +3539,13 @@ function productionTimerCardHtml(wo, pipe, sec){
 /* Which braider, if any, is reporting against the reel on screen. The link is
  * braider_live.pipe_code, set from the picker below. Returns null when no agent
  * has been attached, which is the normal state until someone does it. */
+/* The card appears on two pages that keep the reel in different places: the
+ * operator view in STATE.pipe/STATE.workOrder, the dashboard reel detail in
+ * STATE.pdData. Whoever renders the card sets STATE.braiderCtx first. */
+function braiderCtx(){
+  return STATE.braiderCtx || {pipeCode: STATE.pipeCode, wo: STATE.workOrder};
+}
+
 function braiderForPipe(pipeCode){
   var list = (STATE.braider && STATE.braider.braiders) || [];
   for (var i = 0; i < list.length; i++){
@@ -3550,7 +3557,7 @@ function braiderForPipe(pipeCode){
 function loadBraiderLive(quiet){
   return apiGet('braiderStatus').then(function(d){
     STATE.braider = d;
-    var b = braiderForPipe(STATE.pipeCode);
+    var b = braiderForPipe(braiderCtx().pipeCode);
     if (!b) { if (!quiet) renderBraiderLive(); return; }
     // Midnight local, so "today" means the shift you are standing in rather
     // than a rolling 24 hours that straddles two days of production.
@@ -3578,7 +3585,7 @@ function braiderLiveInnerHtml(){
   var list = (STATE.braider && STATE.braider.braiders) || null;
   if (!list) return '<p class="muted">Loading&hellip;</p>';
 
-  var b = braiderForPipe(STATE.pipeCode);
+  var b = braiderForPipe(braiderCtx().pipeCode);
   if (!b){
     if (!list.length) return '<p class="muted">No braider agent has reported yet. ' +
       'Once <code>8_PUSH_LIVE.bat</code> runs on the floor the machine appears here.</p>';
@@ -3610,7 +3617,8 @@ function braiderLiveInnerHtml(){
       (b.DownMinutes !== null && b.DownMinutes !== undefined
         ? ' <span class="muted">down '+fmtHrsMin(b.DownMinutes)+'</span>' : '');
 
-  var target = Number(STATE.workOrder && STATE.workOrder.BR_LineSpeed);
+  var ctxWo = braiderCtx().wo;
+  var target = Number(ctxWo && ctxWo.BR_LineSpeed);
   var pace = (target > 0 && d.SpeedRunningFtMin) ? Math.round(100*d.SpeedRunningFtMin/target) : null;
 
   return '<div class="row">' + pill +
@@ -3684,7 +3692,7 @@ function bindBraiderLive(){
     var m = (E('brPick')||{}).value || '';
     if (!m) { toast('Pick a braider first.', true); return; }
     pickBtn.disabled = true;
-    apiPost('setBraiderReel', {machine: m, pipeCode: STATE.pipeCode})
+    apiPost('setBraiderReel', {machine: m, pipeCode: braiderCtx().pipeCode})
       .then(function(){ toast('Linked.'); return loadBraiderLive(); })
       .catch(function(err){ pickBtn.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
   });
@@ -4389,6 +4397,7 @@ function startProdTick(wo, pipe, sec){
 
 function bindProductionTimer(wo, pipe, sec){
   if (sec === 'Braidline'){
+    STATE.braiderCtx = {pipeCode: STATE.pipeCode, wo: wo};
     // No Stop/Resume/Bobbin controls to bind — see braidlineSpeedCardHtml. But
     // the live card does need loading, and refreshing: the agent posts every
     // 15 s, so 10 s here keeps the screen roughly as fresh as the data can be.
@@ -5344,7 +5353,19 @@ function renderPipeDetail(){
           return block ? '<section class="card">'+block+'</section>' : '';
         })()
       : '') +
+    (sec === 'Braidline' ? braiderLiveCardHtml() : '') +
     resetCardHtml(pipe, sec, data);
+
+  if (sec === 'Braidline'){
+    STATE.braiderCtx = {pipeCode: pipe.PipeCode, wo: wo};
+    STATE.braiderError = null;
+    loadBraiderLive();
+    if (STATE.braiderTimer) clearInterval(STATE.braiderTimer);
+    STATE.braiderTimer = setInterval(function(){
+      if (!E('brLiveRoot')) { clearInterval(STATE.braiderTimer); STATE.braiderTimer = null; return; }
+      loadBraiderLive(true);
+    }, 10000);
+  }
 
   if (keepConfirm !== null && E('rsConfirm')) E('rsConfirm').value = keepConfirm;
   if (keepLog !== null && E('rsIncludeLog')) E('rsIncludeLog').checked = keepLog;
