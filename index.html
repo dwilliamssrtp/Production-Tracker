@@ -6165,7 +6165,10 @@ function loadReport(pipeCode, quiet){
     // Re-rendering always preserves scroll here - the reader is already looking
     // at something by this point.
     loadReportBraider(data).then(function(){
-      if (STATE.rpPipe === pipeCode && STATE.rpBraiderDay) preserveScroll(renderReport);
+      // Re-render for the reason as well as the figures: if the braider block
+      // failed, the explanation is the only thing that will say so.
+      if (STATE.rpPipe === pipeCode && (STATE.rpBraiderDay || STATE.rpBraiderWhy))
+        preserveScroll(renderReport);
     });
   }).catch(function(err){
     if (err && err.sessionExpired) return;
@@ -6649,7 +6652,11 @@ function rpSpeedCellsHtml(wo, readings, sec, prefix){
  * agent attached, which is every reel before step 8 is set up. */
 function rpBraiderHtml(data){
   var d = STATE.rpBraiderDay;
-  if (!d || d.Samples === undefined || d.Samples === 0) return '';
+  if (!d || d.Samples === undefined || d.Samples === 0)
+    return STATE.rpBraiderWhy
+      ? '<p class="muted" style="font-size:11px;margin:0 0 6px">Braider figures unavailable &mdash; ' +
+        esc(STATE.rpBraiderWhy) + '</p>'
+      : '';
   return '<div class="kpis" style="margin-bottom:6px">' +
       '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft counted by the machine</i></div>' +
       '<div class="kpi"><b>Line speed</b><span>'+fmtNum(d.SpeedRunningFtMin,2)+'</span><i>ft/min while running</i></div>' +
@@ -6666,6 +6673,7 @@ function rpBraiderHtml(data){
  * braider attached resolves to nothing and the block simply does not appear. */
 function loadReportBraider(data){
   STATE.rpBraiderDay = null;
+  STATE.rpBraiderWhy = null;
   var pipe = data && data.pipe;
   if (!pipe) return Promise.resolve();
   return apiGet('braiderStatus').then(function(st){
@@ -6674,13 +6682,22 @@ function loadReportBraider(data){
     for (var i = 0; i < list.length; i++){
       if (list[i].PipeCode && list[i].PipeCode === pipe.PipeCode) { hit = list[i]; break; }
     }
-    if (!hit) return;
+    if (!hit) { STATE.rpBraiderWhy = 'No braider is linked to this reel.'; return; }
     var from = pipe.BR_StartedAt || null;
     var to   = pipe.BR_CompletedAt || new Date().toISOString();
-    if (!from) return;   // nothing sensible to bound the window with
+    if (!from) { STATE.rpBraiderWhy = 'Braidline has no start time, so there is no window to report over.'; return; }
     return apiGet('braiderDay', {machine: hit.Machine, from: from, to: to})
-      .then(function(day){ STATE.rpBraiderDay = day; });
-  }).catch(function(){ /* the report is still worth showing without it */ });
+      .then(function(day){
+        STATE.rpBraiderDay = day;
+        if (day && day.Samples === 0)
+          STATE.rpBraiderWhy = 'No braider samples between ' + fmtStamp(from) + ' and ' + fmtStamp(to) + '.';
+      });
+  }).catch(function(err){
+    /* This used to swallow everything, so a broken rollup and a reel with no
+     * agent looked identical: an absent block and no way to tell which. The
+     * report is still worth showing without the figures, but not silently. */
+    STATE.rpBraiderWhy = (err && err.message) || String(err);
+  });
 }
 
 function rpSectionSummaryHtml(data, sec){
