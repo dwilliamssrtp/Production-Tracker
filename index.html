@@ -3692,7 +3692,7 @@ function braiderDayKpisHtml(d){
       '<div class="kpi"><b>Produced</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft'+(d.Resets?' &middot; '+d.Resets+' reel reset'+(d.Resets===1?'':'s'):'')+'</i></div>' +
       '<div class="kpi"><b>Running</b><span>'+fmtNum(d.RunningMin,0)+'</span><i>min</i></div>' +
       '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'&mdash;')+
-        '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
+        '</span><i>'+braiderDownSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Overall speed</b><span>'+fmtNum(d.SpeedOverallFtMin,2)+'</span><i>ft/min incl. downtime</i></div>' +
     '</div>' +
     unmonitoredNoteHtml(d, '');
@@ -3744,10 +3744,10 @@ function braiderStopsHtml(d){
      * says the window outright and marks the duration as approximate. */
     if (isInf){
       var reasonI = downtimeReasonCellHtml(s);
-      return '<tr style="opacity:.75">' +
+      return '<tr style="opacity:'+(s.Scheduled?'.5':'.75')+'">' +
         '<td class="l muted" colspan="2">somewhere between ' +
           esc(fmtStamp(s.Start)) + ' and ' + esc(fmtStamp(s.End)) + '</td>' +
-        '<td>~'+fmtDur(s.Minutes)+'</td>' +
+        '<td>~'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
         '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
         '<td class="l"><span class="pill" style="background:transparent;border:1px dashed var(--mut);color:var(--mut)">' +
           'Estimated</span></td>' +
@@ -3765,7 +3765,7 @@ function braiderStopsHtml(d){
       '<td class="l">'+(s.Open
           ? '<span class="pill" style="background:var(--crit)">still '+(isGap?'off':'stopped')+'</span>'
           : esc(fmtStamp(s.End)))+'</td>' +
-      '<td>'+fmtDur(s.Minutes)+'</td>' +
+      '<td>'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
       '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
       '<td class="l"><span class="pill" style="background:'+(isGap?'var(--warn)':'var(--mut)')+'">' +
         (isGap?'Off':'Stopped')+'</span>'+madeNote+'</td>' +
@@ -3773,22 +3773,31 @@ function braiderStopsHtml(d){
     '</tr>';
   }).join('');
 
-  var measured = (Number(d.StoppedMin)||0) + (Number(d.GapMin)||0);
-  var est      = Number(d.InferredMin)||0;
-  var parts = [];
-  if (Number(d.StoppedMin) > 0) parts.push(fmtDur(d.StoppedMin)+' stopped');
-  if (Number(d.GapMin)     > 0) parts.push(fmtDur(d.GapMin)+' off');
-  if (est                  > 0) parts.push(fmtDur(est)+' estimated');
+  var counted = Number(d.CountedDownMin);
+  var sched   = Number(d.ScheduledMin) || 0;
+  var est     = Number(d.InferredMin)  || 0;
+  if (isNaN(counted)) counted = (Number(d.StoppedMin)||0) + (Number(d.GapMin)||0) + est - sched;
 
   return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">' +
       'Downtime log</h3>' +
     '<table class="tbl"><thead><tr>' +
       '<th>Stopped at</th><th>Started again</th><th>Duration</th><th>At ft</th><th>What</th><th>Reason</th>' +
     '</tr></thead><tbody>'+body+'</tbody>' +
-    '<tfoot><tr><td class="l" colspan="2"><b>Total down</b></td>' +
-      '<td><b>'+fmtDur(measured + est)+'</b></td><td></td>' +
-      '<td class="l muted" colspan="2">'+parts.join(' &middot; ')+'</td>' +
-    '</tr></tfoot></table>' +
+    /* Two totals, because they answer different questions. Counted downtime is
+     * what the line lost when it was supposed to be producing. Scheduled time
+     * is lunch and the end of shift: real hours, not a failure, and excluded
+     * from the percentage rather than hidden. */
+    '<tfoot><tr><td class="l" colspan="2"><b>Counted downtime</b></td>' +
+      '<td><b>'+fmtDur(counted)+'</b></td><td></td>' +
+      '<td class="l muted" colspan="2">' +
+        (d.DownPct !== null && d.DownPct !== undefined ? fmtNum(d.DownPct,1)+'% of productive time' : '') +
+      '</td></tr>' +
+    (sched > 0
+      ? '<tr><td class="l muted" colspan="2">Scheduled (not counted)</td>' +
+        '<td class="muted">'+fmtDur(sched)+'</td><td></td>' +
+        '<td class="l muted" colspan="2">lunch, end of shift</td></tr>'
+      : '') +
+    '</tfoot></table>' +
     (est > 0
       ? '<div class="muted" style="font-size:10px;margin-top:4px">Estimated rows are not measurements. ' +
         'No agent was running for that part of the run, so the downtime is worked out from the pipe made ' +
@@ -3802,6 +3811,18 @@ function braiderStopsHtml(d){
 function estAssumedSpeed(d){
   var l = (d && d.InferredList) || [];
   return l.length ? Number(l[0].AssumedSpeed) : 0;
+}
+
+/* Subtitle under the Downtime percentage. Counts the stops that count, and
+ * names the scheduled time rather than letting it disappear: a figure that
+ * silently drops 14 hours is worse than one that never had them. */
+function braiderDownSubHtml(d){
+  var counted = Number(d.CountedDownMin);
+  if (isNaN(counted)) counted = Number(d.StoppedMin) || 0;
+  var n = (Number(d.Stops)||0) + (Number(d.Gaps)||0) + (Number(d.Inferred)||0);
+  var sched = Number(d.ScheduledMin) || 0;
+  return fmtNum(counted,0) + ' min in ' + n + ' stop' + (n === 1 ? '' : 's') +
+    (sched > 0 ? ' &middot; ' + fmtNum(sched,0) + ' min scheduled, not counted' : '');
 }
 
 /* The reason cell, for all three kinds of entry.
@@ -6698,7 +6719,7 @@ function rpBraiderHtml(data){
       '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft counted by the machine</i></div>' +
       '<div class="kpi"><b>Line speed</b><span>'+fmtNum(d.SpeedRunningFtMin,2)+'</span><i>ft/min while running</i></div>' +
       '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'—')+
-        '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
+        '</span><i>'+braiderDownSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(d.AngleDeg,2)+'</span><i>deg &middot; pitch '+fmtNum(d.PitchMin,3)+'</i></div>' +
     '</div>' +
     unmonitoredNoteHtml(d, 'margin-bottom:6px') +
