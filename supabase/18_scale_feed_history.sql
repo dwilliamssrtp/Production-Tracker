@@ -163,9 +163,18 @@
 --
 -- After: Consumed 305.5, Added 47.5, start weight 902, SlowRise 0, 1 stretch.
 --
--- NOT a side effect of the above, and worth chasing on the floor: at 22:19-22:20
--- on 12-08 the backer went 644 -> -78 (722 lb, hand_remove). The box came off
--- and the platform is reading NEGATIVE, exactly as it did after the 12-04 box
--- change. Nobody is re-zeroing the scale after a box is lifted. It lands in
--- Removed, never in Consumed, so no consumption figure is wrong because of it --
--- but a cell sitting at -78 is one more reason the overdue calibration matters.
+-- NOT a side effect of the above: at 22:19-22:20 on 12-08 the backer went
+-- 644 -> -78 (722 lb, hand_remove) when the box came off.
+--
+-- THE NEGATIVE READING IS CORRECT AND DELIBERATE. The floor TARES the scale with
+-- an empty box and its pallet sitting on the platform, so every reading is NET
+-- MATERIAL. Take the box and pallet away and the scale necessarily reads the
+-- negative of that tare, about -78 lb. It is not a missed re-zero and not a
+-- fault -- and it is good news for every figure here, because Consumed is
+-- material only, with no box or pallet weight folded in.
+--
+-- One consequence worth knowing: a box-off amount that crosses zero carries the
+-- tare with it. 644 -> -78 reports 722 lb where only 644 lb of material left.
+-- That lands in Removed, which by the floor's own decision never touches used
+-- weight, so no consumption figure is wrong. Do not try to "fix" it by netting
+-- the tare back in.
