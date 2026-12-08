@@ -3648,9 +3648,21 @@ function braiderDayKpisHtml(d){
         '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
       '<div class="kpi"><b>Overall speed</b><span>'+fmtNum(d.SpeedOverallFtMin,2)+'</span><i>ft/min incl. downtime</i></div>' +
     '</div>' +
-    (d.UnmonitoredMin > 1
-      ? '<div class="muted" style="font-size:10px">'+fmtNum(d.UnmonitoredMin,0)+
-        ' min today had no agent reporting &mdash; not counted as running or stopped.</div>' : '');
+    unmonitoredNoteHtml(d, '');
+}
+
+/* Produced counts every foot the machine counter gained, including footage
+ * that appeared across a reporting gap. That footage is real pipe, but nobody
+ * timed it, so it is excluded from line speed and called out here rather than
+ * left to look like observed production. */
+function unmonitoredNoteHtml(d, style){
+  if (!d || !(d.UnmonitoredMin > 1)) return '';
+  var gap = Number(d.ProducedUnmonitoredFt);
+  return '<div class="muted" style="font-size:10px'+(style?';'+style:'')+'">' +
+    fmtNum(d.UnmonitoredMin,0) + ' min had no agent reporting &mdash; not counted as running or stopped' +
+    (gap > 0.05
+      ? ', and the ' + fmtNum(gap,1) + ' ft that appeared over that gap is in Produced but not in line speed'
+      : '') + '.</div>';
 }
 
 /* The PLC records that the line stopped, never why. This is the only place a
@@ -6456,9 +6468,7 @@ function rpBraiderHtml(data){
         '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
       '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(d.AngleDeg,2)+'</span><i>deg &middot; pitch '+fmtNum(d.PitchMin,3)+'</i></div>' +
     '</div>' +
-    (d.UnmonitoredMin > 1
-      ? '<div class="muted" style="font-size:10px;margin-bottom:6px">'+fmtNum(d.UnmonitoredMin,0)+
-        ' min of this run had no agent reporting.</div>' : '');
+    unmonitoredNoteHtml(d, 'margin-bottom:6px');
 }
 
 /* Fetched alongside the report rather than inside renderReport, because the
