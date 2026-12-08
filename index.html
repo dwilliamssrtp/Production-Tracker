@@ -786,6 +786,9 @@ function supaRoute(action, a){
     case 'setBraiderGapReason':  return ['api_set_braider_gap_reason', {
       p_token: t, p_machine: a.machine, p_last_seen: a.lastSeen, p_reason: a.reason,
       p_notes: a.notes || '', p_operator: a.operator || ''}];
+    case 'setBraiderInferredReason': return ['api_set_braider_inferred_reason', {
+      p_token: t, p_id: Number(a.id), p_reason: a.reason,
+      p_notes: a.notes || '', p_operator: a.operator || ''}];
 
     case 'listRecipes':  return ['api_list_recipes',  {p_token: t}];
     case 'saveRecipe':   return ['api_save_recipe',   {
@@ -3695,12 +3698,37 @@ function unmonitoredNoteHtml(d, style){
  * The PLC records that the line stopped, never why, so every entry without a
  * reason shows an open prompt rather than quietly reading as blank. */
 function braiderStopsHtml(d){
-  var rows = ((d && d.StopList) || []).concat((d && d.GapList) || []);
+  var rows = ((d && d.StopList) || [])
+    .concat((d && d.GapList) || [])
+    .concat((d && d.InferredList) || []);
   if (!rows.length) return '';
   rows.sort(function(a,b){ return new Date(b.Start) - new Date(a.Start); });
 
   var body = rows.map(function(s){
     var isGap = (s.Kind === 'gap');
+    var isInf = (s.Kind === 'inferred');
+
+    /* An estimate has no start and no end - only a window it happened inside
+     * and a number of minutes. Showing its window in the same two columns as
+     * a measured stop's clock times would read as a 13-hour stop, so the row
+     * says the window outright and marks the duration as approximate. */
+    if (isInf){
+      var reasonI = s.ReasonCode
+        ? esc(s.ReasonCode) + (s.Notes ? ' <span class="muted">&mdash; '+esc(s.Notes)+'</span>' : '')
+        : '<select class="brReason" data-inferred="'+esc(s.Id)+'" style="font-size:11px">' +
+            '<option value="">why?</option>' +
+            DOWNTIME_REASONS.map(function(r){ return '<option>'+esc(r)+'</option>'; }).join('') +
+          '</select>';
+      return '<tr style="opacity:.75">' +
+        '<td class="l muted" colspan="2">somewhere between ' +
+          esc(fmtStamp(s.Start)) + ' and ' + esc(fmtStamp(s.End)) + '</td>' +
+        '<td>~'+fmtDur(s.Minutes)+'</td>' +
+        '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
+        '<td class="l"><span class="pill" style="background:transparent;border:1px dashed var(--mut);color:var(--mut)">' +
+          'Estimated</span></td>' +
+        '<td class="l">'+reasonI+'</td>' +
+      '</tr>';
+    }
     var reason = s.ReasonCode
       ? esc(s.ReasonCode) + (s.Notes ? ' <span class="muted">&mdash; '+esc(s.Notes)+'</span>' : '')
       : '<select class="brReason" style="font-size:11px"' +
@@ -3726,17 +3754,35 @@ function braiderStopsHtml(d){
     '</tr>';
   }).join('');
 
-  var total = (Number(d.StoppedMin)||0) + (Number(d.GapMin)||0);
+  var measured = (Number(d.StoppedMin)||0) + (Number(d.GapMin)||0);
+  var est      = Number(d.InferredMin)||0;
+  var parts = [];
+  if (Number(d.StoppedMin) > 0) parts.push(fmtDur(d.StoppedMin)+' stopped');
+  if (Number(d.GapMin)     > 0) parts.push(fmtDur(d.GapMin)+' off');
+  if (est                  > 0) parts.push(fmtDur(est)+' estimated');
+
   return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">' +
       'Downtime log</h3>' +
     '<table class="tbl"><thead><tr>' +
       '<th>Stopped at</th><th>Started again</th><th>Duration</th><th>At ft</th><th>What</th><th>Reason</th>' +
     '</tr></thead><tbody>'+body+'</tbody>' +
     '<tfoot><tr><td class="l" colspan="2"><b>Total down</b></td>' +
-      '<td><b>'+fmtDur(total)+'</b></td><td></td>' +
-      '<td class="l muted" colspan="2">' +
-        fmtDur(d.StoppedMin) + ' stopped &middot; ' + fmtDur(d.GapMin) + ' off' +
-      '</td></tr></tfoot></table>';
+      '<td><b>'+fmtDur(measured + est)+'</b></td><td></td>' +
+      '<td class="l muted" colspan="2">'+parts.join(' &middot; ')+'</td>' +
+    '</tr></tfoot></table>' +
+    (est > 0
+      ? '<div class="muted" style="font-size:10px;margin-top:4px">Estimated rows are not measurements. ' +
+        'No agent was running for that part of the run, so the downtime is worked out from the pipe made ' +
+        'between two OD checks against a line speed of ' + fmtNum(estAssumedSpeed(d),1) + ' ft/min. ' +
+        'Each gives minutes somewhere inside its window, not a time the machine switched off.</div>'
+      : '');
+}
+
+/* The divisor every estimate was computed with. Stored per row so an old
+ * reconstruction is not silently reinterpreted if the figure is revised. */
+function estAssumedSpeed(d){
+  var l = (d && d.InferredList) || [];
+  return l.length ? Number(l[0].AssumedSpeed) : 0;
 }
 
 /* fmtHrsMin renders a 100-second stop as "0h 2m", which is useless in a log
@@ -3790,7 +3836,11 @@ function bindBraiderLive(){
       // A stop is a stored row with an id; a gap is derived on the fly and is
       // identified by the last reading before contact was lost.
       var gapAt = sel.getAttribute('data-gap');
-      var call = gapAt
+      var infId = sel.getAttribute('data-inferred');
+      var call = infId
+        ? apiPost('setBraiderInferredReason', {id: infId, reason: sel.value,
+                                               notes: '', operator: getOperatorName()})
+        : gapAt
         ? apiPost('setBraiderGapReason', {machine: braiderMachineName(), lastSeen: gapAt,
                                           reason: sel.value, notes: '', operator: getOperatorName()})
         : apiPost('setBraiderStopReason', {id: sel.getAttribute('data-stop'), reason: sel.value,
