@@ -354,6 +354,17 @@
     body.printing-report table{font-size:9px;}
     body.printing-report .kpi{border-color:#bbb;}
 
+    /* The downtime log's reason controls are for filling in, not for reading.
+       On paper a dropdown prints its selected value and an empty note box
+       prints an empty box, so strip the chrome and drop a note that holds
+       nothing — an unclassified stop should read as blank, not as a widget. */
+    body.printing-report .brReason,
+    body.printing-report .brNote{
+      border:none !important;background:none !important;padding:0 !important;
+      appearance:none;-webkit-appearance:none;-moz-appearance:none;
+      color:#000 !important;font-size:9px;max-width:none !important;margin:0 !important;}
+    body.printing-report .brNote:placeholder-shown{display:none;}
+
     /* Reel tags are printed on 4.063" x 6.25" label stock, one per label. The page size
        itself is injected at print time (see printTags) because @page can't be switched
        on a body class — a report and a label can't both own the sheet size. */
@@ -3717,12 +3728,7 @@ function braiderStopsHtml(d){
      * a measured stop's clock times would read as a 13-hour stop, so the row
      * says the window outright and marks the duration as approximate. */
     if (isInf){
-      var reasonI = s.ReasonCode
-        ? esc(s.ReasonCode) + (s.Notes ? ' <span class="muted">&mdash; '+esc(s.Notes)+'</span>' : '')
-        : '<select class="brReason" data-inferred="'+esc(s.Id)+'" style="font-size:11px">' +
-            '<option value="">why?</option>' +
-            DOWNTIME_REASONS.map(function(r){ return '<option>'+esc(r)+'</option>'; }).join('') +
-          '</select>';
+      var reasonI = downtimeReasonCellHtml(s);
       return '<tr style="opacity:.75">' +
         '<td class="l muted" colspan="2">somewhere between ' +
           esc(fmtStamp(s.Start)) + ' and ' + esc(fmtStamp(s.End)) + '</td>' +
@@ -3733,13 +3739,7 @@ function braiderStopsHtml(d){
         '<td class="l">'+reasonI+'</td>' +
       '</tr>';
     }
-    var reason = s.ReasonCode
-      ? esc(s.ReasonCode) + (s.Notes ? ' <span class="muted">&mdash; '+esc(s.Notes)+'</span>' : '')
-      : '<select class="brReason" style="font-size:11px"' +
-          (isGap ? ' data-gap="'+esc(s.Start)+'"' : ' data-stop="'+esc(s.Id)+'"') + '>' +
-          '<option value="">why?</option>' +
-          DOWNTIME_REASONS.map(function(r){ return '<option>'+esc(r)+'</option>'; }).join('') +
-        '</select>';
+    var reason = downtimeReasonCellHtml(s);
 
     var madeNote = (isGap && s.MadeDuringFt > 0.05)
       ? ' <span class="muted" style="font-size:10px">(+'+fmtNum(s.MadeDuringFt,0)+' ft &mdash; it kept running)</span>'
@@ -3789,6 +3789,84 @@ function estAssumedSpeed(d){
   return l.length ? Number(l[0].AssumedSpeed) : 0;
 }
 
+/* The reason cell, for all three kinds of entry.
+ *
+ * It stays editable once set. A reason picked from a dropdown is one click
+ * from being the wrong one, and the first version of this turned into
+ * unchangeable text the moment anything was chosen, so a mis-click was
+ * permanent. The current value is preselected instead.
+ *
+ * The free-text box matters as much as the list: the list cannot anticipate
+ * what actually happened, and "Other" on its own records nothing. Anything
+ * typed here is kept whether or not a reason is picked.
+ *
+ * Identity differs by kind, because the three are stored differently: a stop
+ * and an estimate have row ids, a gap has none - it is derived, and the only
+ * thing naming it is the last reading before contact was lost. */
+function downtimeReasonCellHtml(s){
+  var kind = s.Kind || 'stop';
+  var ref  = (kind === 'gap') ? s.Start : s.Id;
+  var at   = ' data-dt-kind="'+esc(kind)+'" data-dt-ref="'+esc(String(ref))+'"';
+  var cur  = s.ReasonCode || '';
+
+  return '<select class="brReason"'+at+' style="font-size:11px;max-width:120px">' +
+      '<option value=""'+(cur?'':' selected')+'>why?</option>' +
+      DOWNTIME_REASONS.map(function(r){
+        return '<option'+(r === cur ? ' selected' : '')+'>'+esc(r)+'</option>';
+      }).join('') +
+      // A reason set before this list changed must not silently vanish from
+      // the cell just because it is no longer one of the options.
+      (cur && DOWNTIME_REASONS.indexOf(cur) < 0
+        ? '<option selected>'+esc(cur)+'</option>' : '') +
+    '</select>' +
+    '<input class="brNote"'+at+' value="'+esc(s.Notes || '')+'" placeholder="note"' +
+      ' style="font-size:11px;max-width:150px;margin-left:4px">';
+}
+
+/* Binds the reason controls inside any container. The live card and the
+ * report both draw this table; before this the report's copy was inert -
+ * the dropdowns were there and did nothing, because only the live card ever
+ * bound them. */
+function bindDowntimeReasons(root){
+  if (!root) return;
+  var save = function(el){
+    var kind = el.getAttribute('data-dt-kind');
+    var ref  = el.getAttribute('data-dt-ref');
+    var cell = el.parentNode;
+    var sel  = cell.querySelector('.brReason');
+    var note = cell.querySelector('.brNote');
+    var reason = sel ? sel.value : '';
+    var notes  = note ? note.value.trim() : '';
+    if (!reason && !notes) return;            // nothing to record yet
+
+    el.disabled = true;
+    var args = {reason: reason, notes: notes, operator: getOperatorName()};
+    var call;
+    if (kind === 'inferred')  { args.id = ref;        call = apiPost('setBraiderInferredReason', args); }
+    else if (kind === 'gap')  { args.lastSeen = ref;  args.machine = braiderMachineName();
+                                call = apiPost('setBraiderGapReason', args); }
+    else                      { args.id = ref;        call = apiPost('setBraiderStopReason', args); }
+
+    call.then(function(){
+          el.disabled = false;
+          toast('Reason saved.');
+          // Repaint only where a live card owns the table; the report is
+          // static and reloading it would throw away the scroll position.
+          if (E('brLiveRoot')) return loadBraiderLive(true);
+        })
+        .catch(function(err){ el.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
+  };
+
+  root.querySelectorAll('.brReason').forEach(function(sel){
+    sel.addEventListener('change', function(){ save(sel); });
+  });
+  root.querySelectorAll('.brNote').forEach(function(inp){
+    // Blur rather than keystroke: a note is a sentence, not a setting.
+    inp.addEventListener('change', function(){ save(inp); });
+    inp.addEventListener('keydown', function(e){ if (e.key === 'Enter') inp.blur(); });
+  });
+}
+
 /* fmtHrsMin renders a 100-second stop as "0h 2m", which is useless in a log
  * where most entries are short and the point is to recognise them. Minutes
  * below the hour, hours above it. */
@@ -3831,28 +3909,7 @@ function bindBraiderLive(){
       .catch(function(err){ pickBtn.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
   });
 
-  var host = E('brLiveRoot');
-  if (!host) return;
-  host.querySelectorAll('.brReason').forEach(function(sel){
-    sel.addEventListener('change', function(){
-      if (!sel.value) return;
-      sel.disabled = true;
-      // A stop is a stored row with an id; a gap is derived on the fly and is
-      // identified by the last reading before contact was lost.
-      var gapAt = sel.getAttribute('data-gap');
-      var infId = sel.getAttribute('data-inferred');
-      var call = infId
-        ? apiPost('setBraiderInferredReason', {id: infId, reason: sel.value,
-                                               notes: '', operator: getOperatorName()})
-        : gapAt
-        ? apiPost('setBraiderGapReason', {machine: braiderMachineName(), lastSeen: gapAt,
-                                          reason: sel.value, notes: '', operator: getOperatorName()})
-        : apiPost('setBraiderStopReason', {id: sel.getAttribute('data-stop'), reason: sel.value,
-                                           notes: '', operator: getOperatorName()});
-      call.then(function(){ toast('Reason saved.'); return loadBraiderLive(); })
-          .catch(function(err){ sel.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
-    });
-  });
+  bindDowntimeReasons(E('brLiveRoot'));
 }
 
 /* The live braider card. Rendered for Braidline regardless of the section's
@@ -7331,6 +7388,10 @@ function renderReport(){
   // The report draws collapsible cards too. Without this its headings were inert: they
   // said "tap to open" and nothing happened.
   bindCollapsibles(root);
+  // Same story for the downtime log's reason controls: the report renders the
+  // table, so it must bind it. The report is also the better place to do this
+  // work — a shift's stops get classified sitting down, not at the machine.
+  bindDowntimeReasons(root);
 }
 
 // The default print rules hide everything but the reel tag, so printing a report has
