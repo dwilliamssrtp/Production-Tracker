@@ -155,6 +155,10 @@
   .kpis.lg .kpi span{font-size:26px;}
   .kpis.lg .kpi b{font-size:9.5px;}
 
+  /* An unconfirmed reason is only a suggestion. Dimmed and italic so a screenful
+     of defaults never reads as a screenful of answers. */
+  select.brReason.unset{opacity:.5;font-style:italic;}
+  select.brReason.unset:focus{opacity:1;font-style:normal;}
   .pill{display:inline-block;font-size:9px;font-weight:700;text-transform:uppercase;
     letter-spacing:.04em;padding:2px 7px;border-radius:9px;color:#fff;}
   .pill.notstarted{background:var(--mut);}
@@ -353,6 +357,12 @@
     section.card.coll>h2 .cnt{display:none;}
     body.printing-report table{font-size:9px;}
     body.printing-report .kpi{border-color:#bbb;}
+
+    /* A preselected default is a suggestion, not a record. On paper it must
+       not read as though somebody classified the stop, so an unconfirmed
+       dropdown and its tick print as nothing at all. */
+    body.printing-report .brReason.unset,
+    body.printing-report .brOk{display:none !important;}
 
     /* The downtime log's reason controls are for filling in, not for reading.
        On paper a dropdown prints its selected value and an empty note box
@@ -1458,12 +1468,17 @@ function pillHtml(status){
   return '<span class="pill '+cls+'">'+esc(status||'Not started')+'</span>';
 }
 
-/* Bobbin change is first because on Braidline it is the common case, not an
+/* Bobbin changeout is first because on Braidline it is the common case, not an
  * exception: frequent, expected, and the reason manual Stop/Resume was
  * abandoned for this section. Logging it by hand every time was more than
  * operators would do, which is precisely the job the PLC agent now does. */
-var DOWNTIME_REASONS = ['Bobbin change', 'Mechanical', 'Material', 'Changeover',
+var DOWNTIME_REASONS = ['Bobbin changeout', 'Mechanical', 'Material', 'Changeover',
                         'Quality hold', 'Break', 'Lunch', 'End of shift', 'Other'];
+
+/* What an unclassified braider stop is assumed to be until somebody says
+ * otherwise. Preselected so the usual answer is one tap, never stored until
+ * it is confirmed. */
+var DOWNTIME_DEFAULT = 'Bobbin changeout';
 
 function fmtHrsMin(minutes){
   minutes = Math.round(minutes);
@@ -3808,19 +3823,29 @@ function downtimeReasonCellHtml(s){
   var ref  = (kind === 'gap') ? s.Start : s.Id;
   var at   = ' data-dt-kind="'+esc(kind)+'" data-dt-ref="'+esc(String(ref))+'"';
   var cur  = s.ReasonCode || '';
+  var set  = !!cur;
+  // Unclassified rows open on the usual answer so confirming it is one tap.
+  // Nothing is stored until it is confirmed, because a default that saved
+  // itself would fill the record with an assumption nobody made.
+  var show = set ? cur : DOWNTIME_DEFAULT;
 
-  return '<select class="brReason"'+at+' style="font-size:11px;max-width:120px">' +
-      '<option value=""'+(cur?'':' selected')+'>why?</option>' +
+  return '<select class="brReason'+(set?'':' unset')+'"'+at +
+      ' style="font-size:11px;max-width:130px">' +
       DOWNTIME_REASONS.map(function(r){
-        return '<option'+(r === cur ? ' selected' : '')+'>'+esc(r)+'</option>';
+        return '<option'+(r === show ? ' selected' : '')+'>'+esc(r)+'</option>';
       }).join('') +
       // A reason set before this list changed must not silently vanish from
       // the cell just because it is no longer one of the options.
-      (cur && DOWNTIME_REASONS.indexOf(cur) < 0
+      (set && DOWNTIME_REASONS.indexOf(cur) < 0
         ? '<option selected>'+esc(cur)+'</option>' : '') +
     '</select>' +
+    // The tick is what turns the suggestion into a record, and its presence is
+    // also how an unconfirmed row is told apart from a confirmed one at a
+    // glance. Picking anything different from the dropdown saves outright.
+    (set ? '' : '<button class="btn sm brOk"'+at+' title="Confirm this reason"' +
+                ' style="padding:1px 7px;margin-left:3px;font-size:11px">&check;</button>') +
     '<input class="brNote"'+at+' value="'+esc(s.Notes || '')+'" placeholder="note"' +
-      ' style="font-size:11px;max-width:150px;margin-left:4px">';
+      ' style="font-size:11px;max-width:140px;margin-left:4px">';
 }
 
 /* Binds the reason controls inside any container. The live card and the
@@ -3835,9 +3860,16 @@ function bindDowntimeReasons(root){
     var cell = el.parentNode;
     var sel  = cell.querySelector('.brReason');
     var note = cell.querySelector('.brNote');
-    var reason = sel ? sel.value : '';
-    var notes  = note ? note.value.trim() : '';
+    var notes   = note ? note.value.trim() : '';
+    var pending = sel && sel.classList.contains('unset');
+    /* Only the tick or an actual pick commits a reason. Typing a note while
+     * the dropdown still shows its suggestion records the note alone - the
+     * person wrote a detail, they did not agree to the default, and a note
+     * saying "something else happened" must not file itself as a bobbin
+     * changeout. The row keeps its tick until somebody presses it. */
+    var reason = (pending && el === note) ? '' : (sel ? sel.value : '');
     if (!reason && !notes) return;            // nothing to record yet
+    if (sel && reason) sel.classList.remove('unset');
 
     el.disabled = true;
     var args = {reason: reason, notes: notes, operator: getOperatorName()};
@@ -3864,6 +3896,11 @@ function bindDowntimeReasons(root){
     // Blur rather than keystroke: a note is a sentence, not a setting.
     inp.addEventListener('change', function(){ save(inp); });
     inp.addEventListener('keydown', function(e){ if (e.key === 'Enter') inp.blur(); });
+  });
+  // Accepting the preselected default, which fires no change event precisely
+  // because it is already showing the answer.
+  root.querySelectorAll('.brOk').forEach(function(btn){
+    btn.addEventListener('click', function(){ save(btn); });
   });
 }
 
