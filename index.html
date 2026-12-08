@@ -3426,6 +3426,13 @@ function viewOperator(){
     '</div>' : ''),
     esc(status || '')) +
 
+  /* Braider telemetry is NOT gated on the section being "In progress". The
+   * machine is running or it is not, whatever the paperwork says, and gating
+   * it created a deadlock: the card holds the control that links a reel to a
+   * braider, so a reel nobody had started could never be linked, and so could
+   * never collect any data. */
+  (sec === 'Braidline' ? braiderLiveCardHtml() : '') +
+
   productionTimerCardHtml(wo, pipe, sec) +
 
   card('read-'+sec, 'Hourly reading',
@@ -3696,21 +3703,23 @@ function bindBraiderLive(){
   });
 }
 
+/* The live braider card. Rendered for Braidline regardless of the section's
+ * status: the machine is either running or it is not, whatever the paperwork
+ * says, and this card holds the control that links a reel to a braider. */
+function braiderLiveCardHtml(){
+  return '<section class="card">' +
+      '<h2>Braider &mdash; live</h2>' +
+      '<div id="brLiveRoot"><p class="muted">Loading&hellip;</p></div>' +
+    '</section>';
+}
+
 function braidlineSpeedCardHtml(wo, sec){
   var actual = computeActualSpeed(STATE.readings, sec);
   var targetSpeed = wo.BR_LineSpeed;
   var pace = (actual && actual.avg!==null && targetSpeed!=='' && targetSpeed!==undefined && Number(targetSpeed)>0)
     ? Math.round(100*actual.avg/Number(targetSpeed)) : null;
 
-  // Live PLC data sits above the manual figures rather than replacing them.
-  // The manual calculation is the fallback for any reel with no agent attached,
-  // and while both exist they cross-check each other.
-  var live = '<section class="card">' +
-      '<h2>Braider &mdash; live</h2>' +
-      '<div id="brLiveRoot"><p class="muted">Loading&hellip;</p></div>' +
-    '</section>';
-
-  return live + '<section class="card">' +
+  return '<section class="card">' +
     '<h2>Line speed</h2>' +
     '<p class="muted" style="margin-top:0">No Stop/Resume to press here — actual speed is calculated from the footage marker logged with each OD check.</p>' +
     '<div class="kpis">' +
