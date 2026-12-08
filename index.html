@@ -1447,8 +1447,12 @@ function pillHtml(status){
   return '<span class="pill '+cls+'">'+esc(status||'Not started')+'</span>';
 }
 
-var DOWNTIME_REASONS = ['Mechanical', 'Material', 'Changeover', 'Quality hold',
-                        'Break', 'Lunch', 'End of shift', 'Other'];
+/* Bobbin change is first because on Braidline it is the common case, not an
+ * exception: frequent, expected, and the reason manual Stop/Resume was
+ * abandoned for this section. Logging it by hand every time was more than
+ * operators would do, which is precisely the job the PLC agent now does. */
+var DOWNTIME_REASONS = ['Bobbin change', 'Mechanical', 'Material', 'Changeover',
+                        'Quality hold', 'Break', 'Lunch', 'End of shift', 'Other'];
 
 function fmtHrsMin(minutes){
   minutes = Math.round(minutes);
