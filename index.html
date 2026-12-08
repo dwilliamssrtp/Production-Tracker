@@ -3795,7 +3795,10 @@ function braiderStopsHtml(d){
     (sched > 0
       ? '<tr><td class="l muted" colspan="2">Scheduled (not counted)</td>' +
         '<td class="muted">'+fmtDur(sched)+'</td><td></td>' +
-        '<td class="l muted" colspan="2">lunch, end of shift</td></tr>'
+        // Named from the rows themselves. Spelling out a fixed list here
+        // would go stale the moment the setting changes, and quietly claim
+        // the total was made of things it was not.
+        '<td class="l muted" colspan="2">'+esc(scheduledReasonsIn(rows).join(', '))+'</td></tr>'
       : '') +
     '</tfoot></table>' +
     (est > 0
@@ -3811,6 +3814,19 @@ function braiderStopsHtml(d){
 function estAssumedSpeed(d){
   var l = (d && d.InferredList) || [];
   return l.length ? Number(l[0].AssumedSpeed) : 0;
+}
+
+/* The distinct reasons the server actually marked as scheduled, lower-cased
+ * for running into a sentence. Which reasons those are is a server setting,
+ * so the UI reports what came back rather than restating the rule. */
+function scheduledReasonsIn(rows){
+  var seen = {}, out = [];
+  (rows || []).forEach(function(r){
+    if (!r.Scheduled) return;
+    var k = (r.ReasonCode || 'scheduled').toLowerCase();
+    if (!seen[k]) { seen[k] = 1; out.push(k); }
+  });
+  return out.length ? out : ['scheduled'];
 }
 
 /* Subtitle under the Downtime percentage. Counts the stops that count, and
