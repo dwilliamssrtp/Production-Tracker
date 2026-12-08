@@ -2649,6 +2649,22 @@ function renderScaleAdmin(){
     '</tr>';
   }).join('');
 
+  /* Changing this dropdown now closes one stretch of history and opens another,
+   * so past reels keep reading from the line the scale was really on. Showing
+   * the past moves is what makes that visible -- the old single value gave no
+   * hint that a scale had ever been anywhere else, which is how one cable move
+   * silently rewrote a finished reel's consumption. */
+  var feedHistoryHtml = function(f){
+    var h = f.History || [];
+    if (h.length < 2) return '';
+    return '<div class="muted" style="margin-top:4px;font-size:10px">' +
+      h.map(function(a){
+        return esc(a.Label || a.Key || 'not assigned') + ' &middot; ' +
+               (a.To ? esc(fmtSpan(a.From, a.To))
+                     : esc(fmtClockIso(a.From)) + ' &rarr; now');
+      }).join('<br>') + '</div>';
+  };
+
   var opts = function(sel){
     return '<option value="">&mdash; not assigned &mdash;</option>' +
       roles.map(function(r){
@@ -2663,7 +2679,8 @@ function renderScaleAdmin(){
       '<td class="l"><input data-feed-label="'+esc(f.Serial)+'" value="'+esc(f.Label||'')+'" placeholder="e.g. by the backer" style="width:100%"></td>' +
       '<td>'+scaleWeightCell(f)+'</td>' +
       '<td><span class="muted">'+esc(scaleAgeText(f))+'</span></td>' +
-      '<td><select data-feed-role="'+esc(f.Serial)+'">'+opts(f.AssignedTo)+'</select></td>' +
+      '<td><select data-feed-role="'+esc(f.Serial)+'">'+opts(f.AssignedTo)+'</select>' +
+        feedHistoryHtml(f) + '</td>' +
       '<td>'+(f.AssignedTo ? '' :
         '<button class="btn sm danger" data-feed-forget="'+esc(f.Serial)+'">Forget</button>')+'</td>' +
     '</tr>';
@@ -7131,6 +7148,18 @@ function rpScaleConsumptionHtml(data, sec){
       (r.HandRefills ? ' &middot; ' + r.HandRefills + ' hand refill' + (r.HandRefills===1?'':'s') : '') +
       '</div>';
 
+    /* Frozen figures look identical to live ones, and the difference matters:
+     * a frozen section is the answer as of completion and will never move
+     * again, which is the whole point. LP1075's completed coverline report
+     * went from 95 lb to blank because a cable was moved days later. */
+    if (r.Frozen){
+      html += '<p class="muted" style="margin:0 0 6px;font-size:11px">' +
+        'Figures below were locked when this section was marked complete' +
+        (r.FrozenAt ? ' on ' + esc(fmtTime(r.FrozenAt)) : '') +
+        '. They no longer follow the live scale data, so later changes to ' +
+        'cables, scales or settings cannot alter this reel.</p>';
+    }
+
     html += '<div class="kpis">' +
       '<div class="kpi"><b>Start weight</b><span>' +
         (r.Start ? wv(r.Start.Lb, r.Start.Stale) : '<span class="muted">not recorded</span>') + '</span>' +
@@ -7230,6 +7259,15 @@ function rpScaleConsumptionHtml(data, sec){
 
       html += '<div class="muted" style="margin:10px 0 4px;font-size:10px">' +
         esc(f.Label || f.Serial) + ' <span style="opacity:.6">' + esc(f.Serial) + '</span></div>' +
+        /* This scale was not on this line for the whole run. Say so, because
+         * the gap in the middle is not a quiet spell -- it is weight that
+         * belongs to another line entirely. */
+        (num(f.Stretches) > 1
+          ? '<p class="muted" style="margin:0 0 6px;font-size:11px">This scale was on ' +
+            'another line for part of this run and moved back, so it fed ' +
+            esc(String(f.Stretches)) + ' separate stretches. Only the stretches it ' +
+            'spent here are counted; the time it spent elsewhere belongs to that line.</p>'
+          : '') +
         (recap.length ? '<p class="muted" style="margin:0 0 6px;font-size:11px">' +
           esc(recap.join('; ')) + '.</p>' : '') +
         '<table class="tbl"><thead><tr><th>#</th><th class="l">What happened</th>' +

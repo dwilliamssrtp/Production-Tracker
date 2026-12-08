@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Braidline downtime — LP1025 - 1</title>
+<style>
+  :root{--bg:#14161a;--card:#1b1e24;--line:#2a2f38;--txt:#e6e9ee;--mut:#8b93a1;
+        --blue:#5aa9e6;--warn:#d8a24a;--crit:#d05a5a;--ok:#5fb87a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px;background:var(--bg);color:var(--txt);
+       font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif}
+  h1{font-size:19px;margin:0 0 2px}
+  h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+     color:var(--mut);margin:22px 0 8px;font-weight:600}
+  .sub{color:var(--mut);font-size:12px;margin-bottom:18px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:9px;
+        padding:14px 16px;margin-bottom:16px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:9px}
+  .kpi{background:#20242b;border:1px solid var(--line);border-radius:7px;padding:9px 11px}
+  .kpi b{display:block;font-size:9.5px;text-transform:uppercase;letter-spacing:.05em;
+         color:var(--mut);font-weight:600}
+  .kpi span{display:block;font-size:21px;font-weight:600;margin:3px 0 1px}
+  .kpi i{display:block;font-size:10px;color:var(--mut);font-style:normal}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{text-align:right;font-size:9.5px;text-transform:uppercase;letter-spacing:.05em;
+     color:var(--mut);padding:5px 8px;border-bottom:1px solid var(--line);font-weight:600}
+  td{text-align:right;padding:7px 8px;border-bottom:1px solid #22262d}
+  th.l,td.l{text-align:left}
+  tfoot td{border-top:2px solid var(--line);border-bottom:none;padding-top:9px}
+  .pill{display:inline-block;font-size:9.5px;padding:1.5px 7px;border-radius:9px;
+        font-weight:600;letter-spacing:.03em}
+  .p-stop{background:#3a3f49;color:#cfd5de}
+  .p-est{background:transparent;border:1px dashed var(--mut);color:var(--mut)}
+  .est td{opacity:.78}
+  .muted{color:var(--mut)}
+  .sm{font-size:10.5px}
+  .conf{color:var(--ok);font-weight:600}
+  .attr{color:var(--mut);font-size:10px;font-style:italic}
+  .flagq{color:var(--warn);font-weight:600}
+  tr.odd td{background:#241f1a}
+  .note{background:#1e2128;border-left:3px solid var(--warn);padding:10px 13px;
+        border-radius:0 6px 6px 0;font-size:11.5px;color:#c3cad4;margin-top:14px}
+  .note b{color:var(--txt)}
+</style>
+
+<h1>Braidline downtime &mdash; LP1025 - 1</h1>
+<div class="sub">braider_2 &middot; work order BL20260165-LP1025 &middot; CGH &middot;
+  run from Mon 7 Dec 11:02 &middot; sheet generated Tue 8 Dec 10:25</div>
+
+<div class="card">
+  <div class="kpis">
+    <div class="kpi"><b>Counter now</b><span>3,527</span><i>ft on the machine</i></div>
+    <div class="kpi"><b>Run length</b><span>23h 19m</span><i>since Braidline started</i></div>
+    <div class="kpi"><b>Total down</b><span>16h 36m</span><i>996 min of 1,399</i></div>
+    <div class="kpi"><b>Down share</b><span>71.2%</span><i>of the whole run</i></div>
+    <div class="kpi"><b>Line speed</b><span>8.76</span><i>ft/min at pitch 2.000</i></div>
+    <div class="kpi"><b>Braid angle</b><span>34.92</span><i>deg, steady</i></div>
+  </div>
+</div>
+
+<h2>Downtime log</h2>
+<div class="card">
+<table>
+  <thead><tr>
+    <th class="l">Stopped at</th><th class="l">Started again</th><th>Duration</th>
+    <th>At ft</th><th>Made in window</th><th class="l">What</th><th class="l">Reason</th>
+  </tr></thead>
+  <tbody>
+    <tr class="est"><td class="l">Mon 11:02</td><td class="l">Mon 12:15</td><td>17.1 min</td>
+      <td>0</td><td>483</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l"><span class="conf">&check; confirmed correct</span></td></tr>
+    <tr class="est"><td class="l">Mon 12:15</td><td class="l">Mon 13:07</td><td>26.2 min</td>
+      <td>483</td><td>232</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l">Bobbin change <span class="attr">attributed</span></td></tr>
+    <tr class="est"><td class="l">Mon 13:07</td><td class="l">Mon 13:57</td><td>27.9 min</td>
+      <td>715</td><td>190</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l">Bobbin change <span class="attr">attributed</span></td></tr>
+    <tr class="est"><td class="l">Mon 13:57</td><td class="l">Mon 15:07</td><td>8.1 min</td>
+      <td>905</td><td>545</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l">Bobbin change <span class="attr">attributed</span></td></tr>
+    <tr class="est odd"><td class="l">Mon 15:07</td><td class="l">Mon 16:53</td><td>103.8 min</td>
+      <td>1,450</td><td>17</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l"><span class="flagq">? 4&times; the other changeouts</span></td></tr>
+    <tr class="est"><td class="l">Mon 16:53</td><td class="l">Tue 06:34</td><td>772.8 min</td>
+      <td>1,467</td><td>422</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l"><b>End of shift</b> <span class="conf">&check; confirmed</span></td></tr>
+    <tr class="est"><td class="l">Tue 06:34</td><td class="l">Tue 07:06</td><td>11.8 min</td>
+      <td>1,889</td><td>179</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l muted">&mdash;</td></tr>
+    <tr class="est"><td class="l">Tue 07:06</td><td class="l">Tue 07:55</td><td>10.3 min</td>
+      <td>2,068</td><td>338</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l muted">&mdash;</td></tr>
+    <tr class="est"><td class="l">Tue 07:55</td><td class="l">Tue 09:04</td><td>14.0 min</td>
+      <td>2,406</td><td>479</td><td class="l"><span class="pill p-est">Estimated</span></td>
+      <td class="l muted">&mdash;</td></tr>
+
+    <tr><td class="l">Tue 09:45:00</td><td class="l">Tue 09:46:46</td><td>1.8 min</td>
+      <td>3,254</td><td class="muted">&mdash;</td>
+      <td class="l"><span class="pill p-stop">Stopped</span></td><td class="l muted">&mdash;</td></tr>
+    <tr><td class="l">Tue 09:47:16</td><td class="l">Tue 09:47:48</td><td>32 sec</td>
+      <td>3,255</td><td class="muted">&mdash;</td>
+      <td class="l"><span class="pill p-stop">Stopped</span></td><td class="l muted">&mdash;</td></tr>
+    <tr><td class="l">Tue 09:56:42</td><td class="l">Tue 09:58:13</td><td>1.5 min</td>
+      <td>3,326</td><td class="muted">&mdash;</td>
+      <td class="l"><span class="pill p-stop">Stopped</span></td><td class="l muted">&mdash;</td></tr>
+    <tr><td class="l">Tue 09:58:38</td><td class="l">Tue 09:59:14</td><td>36 sec</td>
+      <td>3,326</td><td class="muted">&mdash;</td>
+      <td class="l"><span class="pill p-stop">Stopped</span></td><td class="l muted">&mdash;</td></tr>
+  </tbody>
+  <tfoot><tr>
+    <td class="l" colspan="2"><b>Total down</b></td><td><b>16h 36m</b></td>
+    <td colspan="2"></td>
+    <td class="l muted sm" colspan="2">992.0 min estimated &middot; 4.4 min measured</td>
+  </tr></tfoot>
+</table>
+</div>
+
+<div class="note">
+  <b>The two kinds of row are not the same quality of fact.</b><br>
+  <b>Stopped</b> rows are measured. The agent was reading the PLC and the times are the
+  machine&rsquo;s own, to the second.<br>
+  <b>Estimated</b> rows are reconstructed. No agent was running before Tue 09:18, so there is
+  no record of when the machine switched off. What survives is an OD check at each end of the
+  window carrying a footage marker and a timestamp. Pipe made &divide; 8.756 ft/min gives the time
+  the line must have been running; the rest of the window is time it cannot have been.
+  So each figure is <b>minutes somewhere inside its window</b> &mdash; not a switch-off time.
+  The &ldquo;made in window&rdquo; column is the tell: 17 ft between 15:07 and 16:53 means it
+  was down almost the whole time, while 545 ft between 13:57 and 15:07 means it barely stopped.
+  <br><br>
+  The 8.756 ft/min divisor was measured at <b>pitch 2.000</b>, over intervals where the counter
+  was actually advancing (439.5 ft in 50.19 min). Nothing recorded what pitch ran on Mon 7 Dec,
+  so it remains an assumption that it was the same. If it was not, every estimated figure is
+  wrong in proportion.
+  <br><br>
+  Unaccounted: <b>14.5 min</b>, the seam between the last OD check at Tue 09:04 and the
+  agent&rsquo;s first sample at Tue 09:18, which neither method covers.
+</div>
+
+<div class="note" style="border-left-color:var(--ok)">
+  <b>Reason confidence is recorded, not flattened.</b>
+  <b>&check; confirmed</b> means Daniel recognised the event from memory.
+  <b>attributed</b> means Daniel judged it likely &mdash; his word was
+  &ldquo;probably&rdquo; &mdash; and it is stored that way rather than as fact.
+  Blank means nobody has said.
+  <br><br>
+  <b>Mon 15:07 is the open question.</b> At 103.8 min it is roughly four times the other
+  changeouts and nearly half of all non-overnight downtime, and the line made 17 ft in
+  1h 44m. The other attributed changeouts run 8&ndash;28 min. It may be a full creel reload,
+  or it may be something else that happened late on Monday; it is left unlabelled rather
+  than swept into the bobbin-change total, which would make that total misleading.
+</div>

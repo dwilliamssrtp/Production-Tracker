@@ -1,0 +1,143 @@
+-- 18_scale_feed_history.sql -- assignment history + frozen figures (2026-12-08)
+--
+-- Two fixes for one incident. Both applied live to mkgbaprutwznmvegpqak as the
+-- migrations named at the bottom.
+--
+-- ---------------------------------------------------------------------------
+-- WHAT WENT WRONG
+-- ---------------------------------------------------------------------------
+-- The floor reported that LP1025's report held 25 weight-change rows that
+-- belonged to other reels. It was not a mix-up of records, because there are no
+-- records: rows are derived from scale_samples at read time and sliced by each
+-- section's time window. Two separate faults stacked up.
+--
+-- 1. LP1025 - 1 Baseline is legitimately long-running (one reel with splices,
+--    worked out of order), so its window is bl_started_at -> now(), two weeks
+--    wide, and it claims every backer weight change in that span.
+--
+-- 2. A9WAOR3ZA is the ONLY connected scale and it was physically MOVED. On
+--    2026-12-04 the cable went from the backer box to the coverline ("no spare
+--    adapters"), and later back. scale_feeds.assigned_to is a single CURRENT
+--    value with no history, so every past report was re-derived against
+--    whichever line the cable happened to be on today.
+--
+-- Proof the Dec 4-5 block was the COVERLINE, not the backer -- LP1075's own
+-- coverline marks against the raw A9WAOR3ZA stream at those instants:
+--
+--     Production start        marked 655   A9WAOR3ZA read 655
+--     Purge, before test pipe marked 574   A9WAOR3ZA read 574
+--     After test pipe         marked 565   A9WAOR3ZA read 565
+--
+-- Consequence: LP1075's COMPLETED coverline report read "Consumed 95 lb" on
+-- Dec 4 and read BLANK on Dec 8. A finished reel lost its numbers because
+-- somebody moved a cable. Nothing warned anyone.
+--
+-- True ownership of the 25 rows:
+--     #1-2    Dec 2 22:53 -> Dec 4 14:48   backer/Baseline, LP1025's own
+--     #3-22   Dec 4 15:48 -> Dec 5 21:20   COVERLINE, LP1075
+--     #23-25  Dec 8 17:55 -> Dec 8 20:13   backer/Baseline, LP1025 (confirmed)
+--
+-- LP1050 gets NOTHING. Its coverline ran Dec 6 15:53 -> Dec 7 14:29, entirely
+-- inside a 68.6-hour gap with zero samples -- the scale was unplugged. There is
+-- no data for it to receive, and the report now says so instead of being blank.
+--
+-- ---------------------------------------------------------------------------
+-- FIX 1: scale_feed_assignments -- the assignment gets a history
+-- ---------------------------------------------------------------------------
+-- (serial, scale_key, effective_from, effective_to). scale_key NULL means the
+-- cable was pulled, so a window with no scale on the line resolves to no feed
+-- rather than borrowing another line's weights. A gist exclusion constraint
+-- forbids two overlapping stretches for one serial (verified: an overlapping
+-- insert raises exclusion_violation).
+--
+-- _scale_segments_live resolves WHICH serial fed this section DURING the window
+-- and CLIPS detection to each stretch:
+--     greatest(effective_from, win_f) .. least(effective_to, win_t)
+-- A scale that moved mid-window contributes only the part it was really here.
+--
+-- Chosen handover times, and why:
+--   2026-12-04 15:37  the platform sat dead flat at 138 lb from 14:49 to 15:37
+--                     (no sampling gap -- the agent never stopped), then wobbled
+--                     while being moved, then the coverline pour began 15:48.
+--   2026-12-06 00:00  inside the 68.6 h gap with no samples, so the boundary
+--                     cannot misattribute anything either way.
+--
+-- api_assign_scale_feed now CLOSES the open stretch and OPENS a new one, so the
+-- next cable move records itself. scale_feeds.assigned_to is kept in step --
+-- _scale_stamp uses it for the LIVE weight, which always means "right now".
+-- A no-op reassignment returns changed:false rather than leaving a zero-length
+-- stretch (the check constraint would reject it anyway).
+--
+-- api_scale_admin returns History per feed, and the page prints the stretches
+-- under the dropdown -- but only for a scale that actually moved. The old
+-- single value gave no hint a scale had ever been anywhere else, which is how
+-- one cable move silently rewrote a finished reel.
+--
+-- STILL MANUAL: correcting a move that happened in the PAST needs a row in
+-- scale_feed_assignments by hand. The UI records moves from now on, not history
+-- nobody entered at the time.
+--
+-- ---------------------------------------------------------------------------
+-- FIX 2: reel_scale_snapshots -- finished reels stop moving
+-- ---------------------------------------------------------------------------
+-- The computing half was renamed _scale_segments_live. _scale_segments is now a
+-- thin resolver: serve the frozen payload if there is one, else derive live. All
+-- existing callers got the behaviour for free.
+--
+-- api_set_section_status freezes on Complete (AFTER the end event, because the
+-- window closes on it) and DELETES the freeze when a section is reopened, so a
+-- reopened section goes back to deriving live. _reset_section_rows deletes it
+-- too. api_unstart_section needs no change: it refuses to run on a Complete
+-- section, and reopening already dropped the freeze.
+--
+-- A frozen payload is stamped Frozen/FrozenAt per scale, and the report says so
+-- in words. Frozen figures look identical to live ones, and the difference is
+-- the whole point.
+--
+-- ---------------------------------------------------------------------------
+-- A BUG THE CLIPPING INTRODUCED, AND THE FIX
+-- ---------------------------------------------------------------------------
+-- _scale_cycles' end-of-series flush emitted whatever residual was open with NO
+-- deadband test. Harmless while each feed had ONE window ending at now(); with
+-- assignment stretches every clipped sub-window ends in a flush, so a 0.5 lb
+-- wobble at the tail of a stretch was published as a draw-down (seen live:
+-- "draw 137.5 -> 137, 0.5 lb"). The flush now clears p_deadband like every
+-- other emission. 30 lb is the stated noise floor; below it is not a real move,
+-- and on a cell four months past calibration it is unmeasurable anyway.
+--
+-- ---------------------------------------------------------------------------
+-- VERIFIED WHEN APPLIED
+-- ---------------------------------------------------------------------------
+--   LP1075 - 1 Coverline   blank  -> 896.0 lb, 5 draws   (recovered exactly)
+--   LP1025 - 1 Baseline    1399.5 -> 305.5 lb, 1 draw    (coverline block gone)
+--   LP1050 - 1 Coverline   no feed at all                (scale was unplugged)
+--   LP1025 remaining rows: #1 slow fill 206, #2 box off 1047.5, then Dec 8's
+--     fill 47.5 and draw 305.5 -- the 0.5 lb phantom gone after the flush fix
+--
+--   FREEZE PROOF, reassigning the cable under a completed reel:
+--       step                report shows   live would show
+--       as-is               896.0          896.0
+--       cable reassigned    896.0          0        <- the exact failure, now dead
+--       restored            896.0          896.0
+--
+--   overlapping assignment insert -> exclusion_violation (constraint works)
+--   assignment split on a throwaway serial -> gapless, non-overlapping, and a
+--     NULL (unplugged) stretch accepted; cascade cleaned up on feed delete
+--   0 unpinned search_path, 0 api_* overloads, 0 tables with RLS off
+--   6 sections frozen (LP1050 - 1 and LP1075 - 1, all three each)
+--   front end: 9/9 assertions on the frozen + moved-scale report paths, and the
+--     admin history renders 3 stretches for the moved scale, nothing for the
+--     liner that never moved, no exception
+--
+-- APPLIED as: scale_feed_assignment_history, scale_feed_assignment_backfill,
+--   reel_scale_snapshots, scale_segments_assignment_aware,
+--   scale_cycles_flush_deadband, freeze_scale_on_complete,
+--   scale_segments_frozen_marker, assign_scale_feed_writes_history,
+--   scale_admin_returns_history
+--
+-- Also: scales.coverline.active set back to true. The slot exists; the
+-- assignment history now decides whether a feed was present in a window, so
+-- "active" no longer has to double as "is a cable plugged in today".
+--
+-- The live database is the source of truth. Pull a current definition with
+-- pg_get_functiondef() rather than trusting a copy here.
