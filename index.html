@@ -770,6 +770,20 @@ function supaRoute(action, a){
     case 'scaleDevices':      return ['api_scale_devices', {p_token: t}];
     case 'updateScaleDevice': return ['api_update_scale_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
     case 'deleteScaleDevice': return ['api_delete_scale_device', {p_token: t, p_id: a.id}];
+    /* Braider telemetry. The agent itself never calls these — it posts to
+     * api_braider_push with its own device key and no session. These are the
+     * read side, plus the admin that mints that key. */
+    case 'braiderStatus':        return ['api_braider_status',  {p_token: t}];
+    case 'braiderDay':           return ['api_braider_day',     {p_token: t, p_machine: a.machine,
+                                                                 p_from: a.from || null, p_to: a.to || null}];
+    case 'braiderDevices':       return ['api_braider_devices', {p_token: t}];
+    case 'createBraiderDevice':  return ['api_create_braider_device', {p_token: t, p_name: a.name}];
+    case 'updateBraiderDevice':  return ['api_update_braider_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
+    case 'deleteBraiderDevice':  return ['api_delete_braider_device', {p_token: t, p_id: a.id}];
+    case 'setBraiderReel':       return ['api_set_braider_reel', {p_token: t, p_machine: a.machine, p_pipe_code: a.pipeCode}];
+    case 'setBraiderStopReason': return ['api_set_braider_stop_reason', {
+      p_token: t, p_id: a.id, p_reason: a.reason, p_notes: a.notes || '', p_operator: a.operator || ''}];
+
     case 'listRecipes':  return ['api_list_recipes',  {p_token: t}];
     case 'saveRecipe':   return ['api_save_recipe',   {
       p_token: t, p_id: a.id || null, p_name: a.name, p_product_code: a.productCode || '',
@@ -1753,6 +1767,7 @@ function bindAdmin(){
   loadAdmin();
   loadScaleAdmin();
   loadScaleDevices();
+  loadBraiderDevices();
   /* A live weight is the whole point of this screen - it is how you tell which
      physical scale is which - so it refreshes itself. The timer is cleared on
      the way out rather than left running behind every other view. */
@@ -1834,6 +1849,11 @@ function renderAdmin(){
   '<section class="card">' +
     '<h2>Factory computers</h2>' +
     '<div id="scDevRoot"><p class="muted">Loading&hellip;</p></div>' +
+  '</section>' +
+
+  '<section class="card">' +
+    '<h2>Braider agents</h2>' +
+    '<div id="brDevRoot"><p class="muted">Loading&hellip;</p></div>' +
   '</section>' +
 
   '<section class="card">' +
@@ -2434,6 +2454,96 @@ function renderScaleDevices(){
     '</div>';
 
   bindScaleDevices(root);
+}
+
+/* One row per computer running the braider agent (step 8 of the braider kit).
+ * Same trade as the scale keys above: the key is kept readable so setting the
+ * machine up again does not force a reissue, and it is acceptable only because
+ * the key can do exactly one thing - push braider telemetry. It cannot read the
+ * tracker, touch a work order, sign in, or write anything to the PLC. */
+function renderBraiderDevices(){
+  var root = E('brDevRoot');
+  if (!root) return;
+  var devs = (STATE.braiderDevices && STATE.braiderDevices.devices) || null;
+  if (!devs) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
+
+  var rows = devs.length ? devs.map(function(d){
+    var seen = d.LastSeen ? fmtTime(d.LastSeen) : '<span class="suspect">never</span>';
+    var key = d.Key
+      ? '<input readonly value="'+esc(d.Key)+'" style="width:100%;font-family:monospace;font-size:10px" onclick="this.select()">'
+      : '<span class="muted">made before keys were kept &mdash; replace it to get one</span>';
+    return '<tr>' +
+      '<td class="l"><input data-brdev-name="'+esc(d.Id)+'" value="'+esc(d.Name)+'" style="width:100%"></td>' +
+      '<td class="l">'+key+'</td>' +
+      '<td class="l">'+seen+'</td>' +
+      '<td>'+(d.Active ? '<span class="ok">Active</span>' : '<span class="muted">Disabled</span>')+'</td>' +
+      '<td>' +
+        '<button class="btn sm" data-brdev-active="'+esc(d.Id)+'" data-to="'+(d.Active?'0':'1')+'">'+(d.Active?'Disable':'Enable')+'</button> ' +
+        '<button class="btn sm danger" data-brdev-del="'+esc(d.Id)+'">Delete</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="5" class="muted">No braider agent set up yet.</td></tr>';
+
+  root.innerHTML =
+    '<p class="muted" style="margin-top:0">Each row is a computer running <code>8_PUSH_LIVE.bat</code> from the braider kit. ' +
+      'Paste the key into its <code>braider-agent.config.json</code>. It can only push footage, speed, angle and stops &mdash; ' +
+      'it is not a login, and it cannot write anything to the machine.</p>' +
+    '<table class="tbl"><thead><tr><th>Computer</th><th>Key</th><th>Last heard</th><th></th><th></th></tr></thead>' +
+    '<tbody>'+rows+'</tbody></table>' +
+    '<div class="row" style="margin-top:10px">' +
+      '<div class="fld" style="flex:1;min-width:180px"><label>Add another computer</label>' +
+        '<input id="brDevName" placeholder="e.g. braider laptop"></div>' +
+      '<button class="btn sm pri" id="brDevBtn" style="align-self:flex-end">Create</button>' +
+    '</div>';
+
+  bindBraiderDevices(root);
+}
+
+function loadBraiderDevices(){
+  return apiGet('braiderDevices').then(function(d){
+    STATE.braiderDevices = d;
+    renderBraiderDevices();
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    var r = E('brDevRoot');
+    if (r) r.innerHTML = '<p class="flag">'+esc(err.message)+'</p>';
+  });
+}
+
+function bindBraiderDevices(root){
+  var btn = E('brDevBtn');
+  if (btn) btn.addEventListener('click', function(){
+    btn.disabled = true; btn.textContent = 'Creating…';
+    apiPost('createBraiderDevice', {name: (E('brDevName')||{}).value || ''})
+      .then(function(){ toast('Created.'); return loadBraiderDevices(); })
+      .catch(function(err){ btn.disabled = false; btn.textContent = 'Create';
+                            if (!err.sessionExpired) toast(err.message, true); });
+  });
+
+  root.querySelectorAll('[data-brdev-name]').forEach(function(inp){
+    inp.addEventListener('blur', function(){
+      apiPost('updateBraiderDevice', {id: inp.getAttribute('data-brdev-name'), name: inp.value, active: null})
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-brdev-active]').forEach(function(b){
+    b.addEventListener('click', function(){
+      apiPost('updateBraiderDevice', {id: b.getAttribute('data-brdev-active'), name: null,
+                                      active: b.getAttribute('data-to') === '1'})
+        .then(function(){ return loadBraiderDevices(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-brdev-del]').forEach(function(b){
+    b.addEventListener('click', function(){
+      if (!confirm('Delete this braider agent? Its key stops working immediately and that laptop goes quiet until it gets a new one.')) return;
+      apiPost('deleteBraiderDevice', {id: b.getAttribute('data-brdev-del')})
+        .then(function(){ toast('Deleted.'); return loadBraiderDevices(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
 }
 
 function loadScaleDevices(){
@@ -3419,13 +3529,188 @@ function productionTimerCardHtml(wo, pipe, sec){
   '</section>';
 }
 
+/* Which braider, if any, is reporting against the reel on screen. The link is
+ * braider_live.pipe_code, set from the picker below. Returns null when no agent
+ * has been attached, which is the normal state until someone does it. */
+function braiderForPipe(pipeCode){
+  var list = (STATE.braider && STATE.braider.braiders) || [];
+  for (var i = 0; i < list.length; i++){
+    if (list[i].PipeCode && list[i].PipeCode === pipeCode) return list[i];
+  }
+  return null;
+}
+
+function loadBraiderLive(quiet){
+  return apiGet('braiderStatus').then(function(d){
+    STATE.braider = d;
+    var b = braiderForPipe(STATE.pipeCode);
+    if (!b) { if (!quiet) renderBraiderLive(); return; }
+    // Midnight local, so "today" means the shift you are standing in rather
+    // than a rolling 24 hours that straddles two days of production.
+    var from = new Date(); from.setHours(0,0,0,0);
+    return apiGet('braiderDay', {machine: b.Machine, from: from.toISOString(), to: new Date().toISOString()})
+      .then(function(day){ STATE.braiderDay = day; renderBraiderLive(); });
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    STATE.braiderError = err.message;
+    renderBraiderLive();
+  });
+}
+
+/* Repaint just this card in place. The whole operator view is not re-rendered
+ * on a 10 s timer - that would blow away half-typed readings underneath. */
+function renderBraiderLive(){
+  var host = E('brLiveRoot');
+  if (!host) return;
+  host.innerHTML = braiderLiveInnerHtml();
+  bindBraiderLive();
+}
+
+function braiderLiveInnerHtml(){
+  if (STATE.braiderError) return '<p class="flag">'+esc(STATE.braiderError)+'</p>';
+  var list = (STATE.braider && STATE.braider.braiders) || null;
+  if (!list) return '<p class="muted">Loading&hellip;</p>';
+
+  var b = braiderForPipe(STATE.pipeCode);
+  if (!b){
+    if (!list.length) return '<p class="muted">No braider agent has reported yet. ' +
+      'Once <code>8_PUSH_LIVE.bat</code> runs on the floor the machine appears here.</p>';
+    return '<p class="muted" style="margin-top:0">This reel is not linked to a braider yet, so there is no live data for it.</p>' +
+      '<div class="row">' +
+        '<div class="fld" style="max-width:220px"><label>Braider running this reel</label>' +
+          '<select id="brPick"><option value="">&mdash; choose &mdash;</option>' +
+          list.map(function(m){
+            return '<option value="'+esc(m.Machine)+'">'+esc(m.Machine)+
+                   (m.PipeCode ? ' (now on '+esc(m.PipeCode)+')' : '')+'</option>';
+          }).join('') + '</select></div>' +
+        '<button class="btn sm pri" id="brPickBtn" style="align-self:flex-end">Link to this reel</button>' +
+      '</div>';
+  }
+
+  var d = STATE.braiderDay || {};
+  // A dead agent must not read as a running machine. If nothing has arrived
+  // recently, say so instead of showing the last value as if it were current.
+  if (b.Stale){
+    return '<div class="row"><span class="pill" style="background:var(--warn)">No data</span>' +
+      '<span class="muted">'+esc(b.Machine)+' last reported '+esc(fmtTime(b.SampledAt))+'. ' +
+      'The agent is not running, or the laptop has no way onto the network.</span></div>' +
+      braiderDayKpisHtml(d);
+  }
+
+  var pill = b.Running
+    ? '<span class="pill inprogress">Running</span>'
+    : '<span class="pill" style="background:var(--crit)">Stopped</span>' +
+      (b.DownMinutes !== null && b.DownMinutes !== undefined
+        ? ' <span class="muted">down '+fmtHrsMin(b.DownMinutes)+'</span>' : '');
+
+  var target = Number(STATE.workOrder && STATE.workOrder.BR_LineSpeed);
+  var pace = (target > 0 && d.SpeedRunningFtMin) ? Math.round(100*d.SpeedRunningFtMin/target) : null;
+
+  return '<div class="row">' + pill +
+      '<span class="spacer"></span>' +
+      '<span class="muted" style="font-size:10px">'+esc(b.Machine)+' &middot; '+esc(b.AgeSeconds)+'s ago</span>' +
+    '</div>' +
+    '<div class="kpis" style="margin-top:8px">' +
+      '<div class="kpi"><b>Reel footage</b><span>'+fmtNum(b.FootageFt,1)+'</span><i>ft on the counter now</i></div>' +
+      '<div class="kpi"><b>Line speed</b><span>'+fmtNum(b.SpeedFtMin,1)+'</span><i>ft/min live'+(target>0?' &middot; target '+target:'')+'</i></div>' +
+      '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(b.AngleDeg,2)+'</span><i>degrees</i></div>' +
+      '<div class="kpi"><b>Pitch</b><span>'+fmtNum(b.PitchIn,3)+'</span><i>in</i></div>' +
+    '</div>' +
+    braiderDayKpisHtml(d) +
+    (pace !== null ? '<div class="lenbar"><div class="lenfill" style="width:'+Math.min(100,pace)+
+       '%;background:'+(pace<80?'var(--crit)':'var(--blue)')+'"></div></div>' +
+       '<div class="muted" style="font-size:10px">Pace '+pace+'% of target while running</div>' : '') +
+    braiderStopsHtml(d);
+}
+
+function braiderDayKpisHtml(d){
+  if (!d || d.Samples === undefined) return '';
+  return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">Today</h3>' +
+    '<div class="kpis">' +
+      '<div class="kpi"><b>Produced</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft'+(d.Resets?' &middot; '+d.Resets+' reel reset'+(d.Resets===1?'':'s'):'')+'</i></div>' +
+      '<div class="kpi"><b>Running</b><span>'+fmtNum(d.RunningMin,0)+'</span><i>min</i></div>' +
+      '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'&mdash;')+
+        '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
+      '<div class="kpi"><b>Overall speed</b><span>'+fmtNum(d.SpeedOverallFtMin,2)+'</span><i>ft/min incl. downtime</i></div>' +
+    '</div>' +
+    (d.UnmonitoredMin > 1
+      ? '<div class="muted" style="font-size:10px">'+fmtNum(d.UnmonitoredMin,0)+
+        ' min today had no agent reporting &mdash; not counted as running or stopped.</div>' : '');
+}
+
+/* The PLC records that the line stopped, never why. This is the only place a
+ * reason gets attached, so every stop without one is shown as an open prompt
+ * rather than quietly left blank. */
+function braiderStopsHtml(d){
+  var stops = (d && d.StopList) || [];
+  if (!stops.length) return '';
+  var rows = stops.slice().reverse().map(function(s){
+    var reason = s.ReasonCode
+      ? esc(s.ReasonCode) + (s.Notes ? ' <span class="muted">&mdash; '+esc(s.Notes)+'</span>' : '')
+      : '<select class="brReason" data-stop="'+esc(s.Id)+'" style="font-size:11px">' +
+          '<option value="">why?</option>' +
+          DOWNTIME_REASONS.map(function(r){ return '<option>'+esc(r)+'</option>'; }).join('') +
+        '</select>';
+    return '<tr>' +
+      '<td class="l">'+esc(fmtTimeOnly(s.Start))+(s.Open?' <span class="pill" style="background:var(--crit)">now</span>':'')+'</td>' +
+      '<td>'+fmtNum(s.Minutes,2)+'</td>' +
+      '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
+      '<td class="l">'+reason+'</td>' +
+    '</tr>';
+  }).join('');
+  return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">Stops today</h3>' +
+    '<table class="tbl"><thead><tr><th>Started</th><th>Min</th><th>At ft</th><th>Reason</th></tr></thead>' +
+    '<tbody>'+rows+'</tbody></table>';
+}
+
+function fmtTimeOnly(iso){ if(!iso) return '—'; var d=new Date(iso); return isNaN(d)?iso:d.toLocaleTimeString(); }
+function fmtNum(v, dp){
+  if (v === null || v === undefined || v === '') return '—';
+  var n = Number(v);
+  if (isNaN(n)) return '—';
+  return n.toLocaleString(undefined, {minimumFractionDigits: dp, maximumFractionDigits: dp});
+}
+
+function bindBraiderLive(){
+  var pickBtn = E('brPickBtn');
+  if (pickBtn) pickBtn.addEventListener('click', function(){
+    var m = (E('brPick')||{}).value || '';
+    if (!m) { toast('Pick a braider first.', true); return; }
+    pickBtn.disabled = true;
+    apiPost('setBraiderReel', {machine: m, pipeCode: STATE.pipeCode})
+      .then(function(){ toast('Linked.'); return loadBraiderLive(); })
+      .catch(function(err){ pickBtn.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
+  });
+
+  var host = E('brLiveRoot');
+  if (!host) return;
+  host.querySelectorAll('.brReason').forEach(function(sel){
+    sel.addEventListener('change', function(){
+      if (!sel.value) return;
+      sel.disabled = true;
+      apiPost('setBraiderStopReason', {id: sel.getAttribute('data-stop'), reason: sel.value,
+                                       notes: '', operator: getOperatorName()})
+        .then(function(){ toast('Reason saved.'); return loadBraiderLive(); })
+        .catch(function(err){ sel.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+}
+
 function braidlineSpeedCardHtml(wo, sec){
   var actual = computeActualSpeed(STATE.readings, sec);
   var targetSpeed = wo.BR_LineSpeed;
   var pace = (actual && actual.avg!==null && targetSpeed!=='' && targetSpeed!==undefined && Number(targetSpeed)>0)
     ? Math.round(100*actual.avg/Number(targetSpeed)) : null;
 
-  return '<section class="card">' +
+  // Live PLC data sits above the manual figures rather than replacing them.
+  // The manual calculation is the fallback for any reel with no agent attached,
+  // and while both exist they cross-check each other.
+  var live = '<section class="card">' +
+      '<h2>Braider &mdash; live</h2>' +
+      '<div id="brLiveRoot"><p class="muted">Loading&hellip;</p></div>' +
+    '</section>';
+
+  return live + '<section class="card">' +
     '<h2>Line speed</h2>' +
     '<p class="muted" style="margin-top:0">No Stop/Resume to press here — actual speed is calculated from the footage marker logged with each OD check.</p>' +
     '<div class="kpis">' +
@@ -4094,7 +4379,20 @@ function startProdTick(wo, pipe, sec){
 }
 
 function bindProductionTimer(wo, pipe, sec){
-  if (sec === 'Braidline') return; // no Stop/Resume/Bobbin controls to bind — see braidlineSpeedCardHtml
+  if (sec === 'Braidline'){
+    // No Stop/Resume/Bobbin controls to bind — see braidlineSpeedCardHtml. But
+    // the live card does need loading, and refreshing: the agent posts every
+    // 15 s, so 10 s here keeps the screen roughly as fresh as the data can be.
+    // Only this card repaints, so a half-typed reading below it survives.
+    STATE.braiderError = null;
+    loadBraiderLive();
+    if (STATE.braiderTimer) clearInterval(STATE.braiderTimer);
+    STATE.braiderTimer = setInterval(function(){
+      if (!E('brLiveRoot')) { clearInterval(STATE.braiderTimer); STATE.braiderTimer = null; return; }
+      loadBraiderLive(true);
+    }, 10000);
+    return;
+  }
   if (!E('prodStatusRow')) return;
   var stopBtn = E('stopProdBtn');
   if (stopBtn) stopBtn.addEventListener('click', function(){ E('stopReasonForm').style.display = 'flex'; E('prodStatusRow').style.display = 'none'; });
@@ -5631,6 +5929,13 @@ function loadReport(pipeCode, quiet){
     // A background refresh must not move a reader; opening the report fresh should start
     // at the top, which it does because there is nothing to preserve.
     if (quiet) preserveScroll(renderReport); else renderReport();
+    // Braider figures need a second round trip, so the report is drawn first
+    // and the block appears a moment later rather than holding up the page.
+    // Re-rendering always preserves scroll here - the reader is already looking
+    // at something by this point.
+    loadReportBraider(data).then(function(){
+      if (STATE.rpPipe === pipeCode && STATE.rpBraiderDay) preserveScroll(renderReport);
+    });
   }).catch(function(err){
     if (err && err.sessionExpired) return;
     if (quiet) return; // a failed background poll keeps the last good render on screen
@@ -6107,6 +6412,47 @@ function rpSpeedCellsHtml(wo, readings, sec, prefix){
       (pace !== null ? pace + '%' : '—')+'</span><i>'+(actual ? actual.points+' footage marks' : 'needs 2 footage marks')+'</i></div>';
 }
 
+/* Braider telemetry on the printed report, covering the reel's own Braidline
+ * window rather than "today" - a reel that ran across two days should report
+ * what the reel did, not what the calendar did. Absent for any reel with no
+ * agent attached, which is every reel before step 8 is set up. */
+function rpBraiderHtml(data){
+  var d = STATE.rpBraiderDay;
+  if (!d || d.Samples === undefined || d.Samples === 0) return '';
+  return '<div class="kpis" style="margin-bottom:6px">' +
+      '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft counted by the machine</i></div>' +
+      '<div class="kpi"><b>Line speed</b><span>'+fmtNum(d.SpeedRunningFtMin,2)+'</span><i>ft/min while running</i></div>' +
+      '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'—')+
+        '</span><i>'+fmtNum(d.StoppedMin,0)+' min in '+(d.Stops||0)+' stop'+(d.Stops===1?'':'s')+'</i></div>' +
+      '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(d.AngleDeg,2)+'</span><i>deg &middot; pitch '+fmtNum(d.PitchMin,3)+'</i></div>' +
+    '</div>' +
+    (d.UnmonitoredMin > 1
+      ? '<div class="muted" style="font-size:10px;margin-bottom:6px">'+fmtNum(d.UnmonitoredMin,0)+
+        ' min of this run had no agent reporting.</div>' : '');
+}
+
+/* Fetched alongside the report rather than inside renderReport, because the
+ * report renders synchronously and this needs a round trip. A reel with no
+ * braider attached resolves to nothing and the block simply does not appear. */
+function loadReportBraider(data){
+  STATE.rpBraiderDay = null;
+  var pipe = data && data.pipe;
+  if (!pipe) return Promise.resolve();
+  return apiGet('braiderStatus').then(function(st){
+    var list = (st && st.braiders) || [];
+    var hit = null;
+    for (var i = 0; i < list.length; i++){
+      if (list[i].PipeCode && list[i].PipeCode === pipe.PipeCode) { hit = list[i]; break; }
+    }
+    if (!hit) return;
+    var from = pipe.BR_StartedAt || null;
+    var to   = pipe.BR_CompletedAt || new Date().toISOString();
+    if (!from) return;   // nothing sensible to bound the window with
+    return apiGet('braiderDay', {machine: hit.Machine, from: from, to: to})
+      .then(function(day){ STATE.rpBraiderDay = day; });
+  }).catch(function(){ /* the report is still worth showing without it */ });
+}
+
 function rpSectionSummaryHtml(data, sec){
   var wo = data.workOrder, pipe = data.pipe;
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
@@ -6130,6 +6476,7 @@ function rpSectionSummaryHtml(data, sec){
 
   return '<section class="card">' +
     '<div class="row" style="margin-bottom:6px"><h3 style="margin:0">'+sec+'</h3>'+pillHtml(pipe[prefix+'_Status'])+'</div>' +
+    (sec === 'Braidline' ? rpBraiderHtml(data) : '') +
     '<div class="kpis">' +
       '<div class="kpi"><b>Length</b><span>'+fmtTol(actualLen)+'</span><i>of '+fmtTol(targetLen)+' ft target</i></div>' +
       timeCells +
