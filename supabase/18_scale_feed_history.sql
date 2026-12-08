@@ -141,3 +141,31 @@
 --
 -- The live database is the source of truth. Pull a current definition with
 -- pg_get_functiondef() rather than trusting a copy here.
+
+-- ---------------------------------------------------------------------------
+-- LP1025 - 1 Baseline: window moved forward, 2026-12-08
+-- ---------------------------------------------------------------------------
+-- Asked for by the floor: the two earliest backer rows belong to a box that is
+-- no longer relevant to the current run. No backfill to another reel wanted --
+-- just gone from this one.
+--
+--     #1  slow fill        984 -> 1190    206 lb   12-02 22:53 -> 12-04 12:27
+--     #2  handling_remove 1185 -> 137.5  1047.5    12-04 14:43 -> 14:48
+--
+-- Done by inserting a 'start' reel_scale_event on the backer at
+-- 2026-12-08 17:55:43 (902 lb), because _scale_segments prefers min(start event)
+-- over <pfx>_started_at for win_f. So:
+--   * bl_started_at still reads 2026-11-24 -- the production record is untouched
+--   * no readings, measurements or samples deleted; the raw weights are all
+--     still in scale_samples
+--   * REVERSIBLE: delete that one start event and both rows come back
+-- A note row on the section records the change and the reason.
+--
+-- After: Consumed 305.5, Added 47.5, start weight 902, SlowRise 0, 1 stretch.
+--
+-- NOT a side effect of the above, and worth chasing on the floor: at 22:19-22:20
+-- on 12-08 the backer went 644 -> -78 (722 lb, hand_remove). The box came off
+-- and the platform is reading NEGATIVE, exactly as it did after the 12-04 box
+-- change. Nobody is re-zeroing the scale after a box is lifted. It lands in
+-- Removed, never in Consumed, so no consumption figure is wrong because of it --
+-- but a cell sitting at -78 is one more reason the overdue calibration matters.
