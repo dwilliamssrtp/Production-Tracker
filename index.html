@@ -57,6 +57,30 @@
   section.card.coll>h2 .cnt{margin-left:auto;font:600 9px/1 "Segoe UI",Arial,sans-serif;
     color:var(--mut);letter-spacing:.04em;text-transform:none;}
 
+  /* Folds — a collapsible block INSIDE a card. The report's section cards each hold
+     seven or eight blocks (chart, every reading, thickness, consumption, cycles, notes,
+     problems) stacked into one scroll, so finding the braider log meant a flick-hunt
+     past a hundred rows of OD readings. The heading carries a count so a shut fold
+     still says what is in it, same bargain as the cards above. */
+  .fold>.foldh{cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none;
+    -webkit-user-select:none;padding:6px 0;margin:12px 0 4px;border-top:1px solid var(--line);
+    font-size:13px;}
+  .fold>.foldh::before{content:"\25BC";font-size:7px;line-height:1;flex:none;color:var(--mut);
+    transition:transform .12s ease;}
+  .fold.shut>.foldh::before{transform:rotate(-90deg);}
+  .fold.shut>.foldh{margin-bottom:0;}
+  .fold>.foldh .cnt{margin-left:auto;font:600 9px/1 "Segoe UI",Arial,sans-serif;
+    color:var(--mut);letter-spacing:.04em;text-transform:none;}
+
+  /* Log filters. Deliberately quiet: they sit above a table and must not read as
+     part of it, because a filtered table showing three of forty rows and looking
+     like the whole record is how a report gets misread. */
+  .rpfilters{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0;
+    font-size:11px;color:var(--mut);}
+  .rpfilters select{font-size:11px;padding:2px 4px;}
+  .rpfilters .rpfcount{margin-left:auto;font-size:10px;}
+  .rpfilters .rpfon{color:var(--warn);font-weight:700;}
+
   /* WHICH REEL AM I ON.
      A reading logged against the wrong reel is a scrap-level mistake and nothing
      downstream catches it, so this is deliberately the loudest thing on the screen. */
@@ -355,6 +379,20 @@
     .cardbody{display:block !important;}
     section.card.coll>h2::before{display:none;}
     section.card.coll>h2 .cnt{display:none;}
+    /* Folds get the same treatment as cards, and for the same reason: shutting
+       one is a screen convenience, not a decision about what the record holds. */
+    .foldbody{display:block !important;}
+    .fold>.foldh::before{display:none;}
+    .fold>.foldh .cnt{display:none;}
+    /* The filter controls themselves do not print, but a printout made while a
+       filter was on must say so on the page — a table that quietly drops rows is
+       the one failure mode of a filter that matters on paper. */
+    .rpfilters select{display:none !important;}
+    .rpfilters{color:#000;font-size:9px;}
+    .rpfilters .rpflabel,.rpfilters .rpfcount{display:none !important;}
+    .rpfilters .rpfprint{display:inline !important;font-weight:700;}
+    /* With every control hidden, an unfiltered bar is an empty strip of nothing. */
+    .rpfilters:not(:has(.rpfprint)){display:none !important;}
     body.printing-report table{font-size:9px;}
     body.printing-report .kpi{border-color:#bbb;}
 
@@ -443,6 +481,25 @@ var DEFAULT_API_URL = 'https://mkgbaprutwznmvegpqak.supabase.co/rest/v1/';
 
 // Kept for the fallback path and so the Settings field can be filled in from memory.
 var APPS_SCRIPT_API_URL = 'https://script.google.com/macros/s/AKfycbz2HsHOh07yVRD6WJoDIPfHlWxysj4Scwr42g1WTgmshCs8r_qr1raS7o5i-cgTZG_-Jg/exec';
+
+/* The backend box is hidden on screen. It never protected anything — the project URL and
+ * the publishable key are both in this file, which every browser downloads — but on a
+ * shop-floor tablet it is one more field nobody should touch, and anyone glancing at the
+ * screen reads the address off it.
+ *
+ * The escape hatch stays: open the app with ?backend=1 and the field is back on the login
+ * screen and in Settings, so pointing a device at Apps Script is still one paste. The
+ * flag is remembered for that browser once used, so a reload inside the session keeps it.
+ */
+function showBackendField(){
+  try {
+    if (new URLSearchParams(location.search).get('backend') === '1'){
+      try { sessionStorage.setItem('srtp_show_backend','1'); } catch(e){}
+      return true;
+    }
+    return sessionStorage.getItem('srtp_show_backend') === '1';
+  } catch(e){ return false; }
+}
 
 // Reading localStorage THROWS (not returns null) when site data is blocked — private
 // browsing, a locked-down tablet, a file:// or data: URL. Unguarded, that kills the
@@ -1328,6 +1385,12 @@ function bindCollapsibles(root){
   var all = E('expandAllBtn');
   if (all) all.addEventListener('click', function(){
     qsa('section.card.coll.shut').forEach(function(s){ setCardOpenState(s, false); });
+    // Folds as well, or the escape hatch only reaches half of what is shut.
+    qsa('.fold.shut').forEach(function(f){
+      f.classList.remove('shut');
+      var b = f.querySelector('.foldbody'); if (b) b.style.display = '';
+      setCardShut(f.dataset.fold, false);
+    });
     refreshExpandAll();
   });
   refreshExpandAll();
@@ -1338,9 +1401,164 @@ function bindCollapsibles(root){
 function refreshExpandAll(){
   var btn = E('expandAllBtn');
   if (!btn) return;
-  var n = qsa('section.card.coll.shut').length;
+  var n = qsa('section.card.coll.shut').length + qsa('.fold.shut').length;
   btn.style.display = n ? '' : 'none';
   btn.textContent = 'Open ' + n + ' closed ' + (n === 1 ? 'section' : 'sections');
+}
+
+/* ---- Folds: collapsible blocks inside a card ----------------------------------
+ *
+ * Same idea as `card`, one level down, sharing its storage so an operator's choice
+ * of what to keep shut survives a reload and the report's own background refresh.
+ *
+ * `note` is the count, and it is not decoration: a shut fold with no note is a
+ * title with nothing to say, and the reader has to open all of them to find the
+ * one with rows in it. `defShut` is the default for a fold nobody has touched —
+ * the long logs start shut, the charts and summaries start open, because the
+ * summary is what a report is for and the log is what you go to afterwards. */
+/* "1 reading" / "4 readings". These counts sit in fold headings where they are the
+ * only thing a shut block says about itself, and "1 readings" in that spot reads as
+ * a page nobody checked. */
+function plural(n, one, many){
+  return n + ' ' + (Number(n) === 1 ? one : (many || one + 's'));
+}
+
+function rpFold(key, title, bodyHtml, note, defShut){
+  if (!bodyHtml) return '';
+  var shut = (CARD_SHUT[key] !== undefined) ? !!CARD_SHUT[key] : !!defShut;
+  return '<div class="fold'+(shut ? ' shut' : '')+'" data-fold="'+esc(key)+'">' +
+      '<h3 class="foldh">'+title+(note ? '<span class="cnt">'+esc(String(note))+'</span>' : '')+'</h3>' +
+      '<div class="foldbody"'+(shut ? ' style="display:none"' : '')+'>'+bodyHtml+'</div>' +
+    '</div>';
+}
+
+function bindFolds(root){
+  qsa('.fold>.foldh', root).forEach(function(h){
+    h.addEventListener('click', function(){
+      var f = h.parentElement, shut = !f.classList.contains('shut');
+      f.classList.toggle('shut', shut);
+      var b = f.querySelector('.foldbody');
+      if (b) b.style.display = shut ? 'none' : '';
+      setCardShut(f.dataset.fold, shut);
+      refreshExpandAll();
+    });
+  });
+}
+
+/* ---- Log filters --------------------------------------------------------------
+ *
+ * The logs on a report are long by nature — a two-day run puts both days' stops in
+ * one table and there is no way to ask "what happened Monday". These filters are
+ * pure presentation: they narrow what is drawn and change nothing stored, so a
+ * filtered report is never a different record, only a smaller view of it.
+ *
+ * State lives in STATE rather than the DOM because the report re-renders itself on
+ * a poll; held in a <select> it would reset every thirty seconds mid-read. */
+function rpFilter(key){
+  return (STATE.rpFilters || {})[key] || '';
+}
+function setRpFilter(key, val){
+  STATE.rpFilters = STATE.rpFilters || {};
+  if (val) STATE.rpFilters[key] = val; else delete STATE.rpFilters[key];
+}
+
+/* Local calendar day of a timestamp, as a sortable key and as a label. Deliberately
+ * local: a shift that ends at 1am belongs to the night it started on as far as
+ * anyone on the floor is concerned, and UTC would file it on the wrong day. */
+function rpDayKey(iso){
+  var d = new Date(iso);
+  if (isNaN(d)) return '';
+  return d.getFullYear() + '-' + ('0'+(d.getMonth()+1)).slice(-2) + '-' + ('0'+d.getDate()).slice(-2);
+}
+function rpDayLabel(key){
+  var p = String(key).split('-');
+  if (p.length !== 3) return String(key);
+  var d = new Date(Number(p[0]), Number(p[1])-1, Number(p[2]));
+  if (isNaN(d)) return String(key);
+  return d.toLocaleDateString([], {weekday:'short', month:'numeric', day:'numeric'});
+}
+
+/* The distinct days present in a set of rows, newest first, with a count each. */
+function rpDayOptions(rows, getIso){
+  var seen = {}, keys = [];
+  (rows || []).forEach(function(r){
+    var k = rpDayKey(getIso(r));
+    if (!k) return;
+    if (seen[k] === undefined) { seen[k] = 0; keys.push(k); }
+    seen[k]++;
+  });
+  keys.sort().reverse();
+  return keys.map(function(k){ return {v: k, t: rpDayLabel(k) + ' (' + seen[k] + ')'}; });
+}
+
+/* The distinct values of some field, for a dropdown. Blank values collapse into one
+ * "unclassified" option rather than an empty line in the list, because an unlabelled
+ * stop is a category — usually the one you are looking for. */
+function rpValueOptions(rows, get, blankLabel){
+  var seen = {}, out = [];
+  (rows || []).forEach(function(r){
+    var v = get(r);
+    v = (v === null || v === undefined) ? '' : String(v);
+    var key = v || '\u0000';
+    if (seen[key] === undefined) { seen[key] = 0; out.push({v: v || '\u0000', raw: v}); }
+    seen[key]++;
+  });
+  out.sort(function(a,b){
+    if (!a.raw) return 1; if (!b.raw) return -1;   // unclassified last
+    return a.raw.localeCompare(b.raw);
+  });
+  return out.map(function(o){
+    return {v: o.v, t: (o.raw || (blankLabel || 'unclassified')) + ' (' + seen[o.v === '\u0000' ? '\u0000' : o.v] + ')'};
+  });
+}
+
+/* A row of dropdowns. Each spec is {key, label, all, options:[{v,t}]}. A dropdown with
+ * nothing to choose between is left out entirely — a day filter offering one day is
+ * a control that cannot do anything, and controls that cannot do anything teach the
+ * reader to ignore the ones that can. */
+function rpFilterBarHtml(specs, shown, total){
+  var live = (specs || []).filter(function(s){ return s.options && s.options.length > 1; });
+  var any  = live.some(function(s){ return !!rpFilter(s.key); });
+  if (!live.length && !any) return '';
+
+  return '<div class="rpfilters">' +
+    live.map(function(s){
+      var cur = rpFilter(s.key);
+      return '<span class="rpflabel' + (cur ? ' rpfon' : '') + '">'+esc(s.label)+'</span>' +
+        '<select data-rpf="'+esc(s.key)+'">' +
+          '<option value=""'+(cur ? '' : ' selected')+'>'+esc(s.all || 'all')+'</option>' +
+          s.options.map(function(o){
+            return '<option value="'+esc(o.v)+'"'+(o.v === cur ? ' selected' : '')+'>'+esc(o.t)+'</option>';
+          }).join('') +
+        '</select>';
+    }).join('') +
+    /* Says what is being hidden, in both media. On screen it is the reassurance
+       that the short table is a filter and not a data loss; on paper the selects
+       are gone and this sentence is the only thing that explains the gap. */
+    (any && total !== undefined
+      ? '<span class="rpfcount rpfon">showing '+shown+' of '+total+'</span>' +
+        '<span class="rpfprint" style="display:none">Filtered view &mdash; ' +
+          shown+' of '+total+' rows shown.</span>'
+      : '') +
+  '</div>';
+}
+
+function bindRpFilters(root){
+  qsa('select[data-rpf]', root).forEach(function(sel){
+    sel.addEventListener('change', function(){
+      setRpFilter(sel.getAttribute('data-rpf'), sel.value);
+      /* Re-render rather than hide rows in place: the totals and counts under
+       * every filtered table are computed from the rows, so hiding some would
+       * leave a footer describing a table that is no longer on screen.
+       *
+       * Which renderer depends on where the bar is. The downtime log is drawn
+       * both on the report and on the live card, and calling the report's
+       * renderer from the operator page would repaint a report nobody is
+       * looking at while leaving the card on screen unchanged. */
+      if (E('rpRoot') && STATE.rpData) preserveScroll(renderReport);
+      else if (E('brLiveRoot')) loadBraiderLive(true);
+    });
+  });
 }
 /* Time is reported, never entered.
  *
@@ -1685,6 +1903,7 @@ function viewLogin(){
       '<button class="btn pri" id="loginBtn">Sign in</button>' +
       '<p class="muted" style="font-size:10.5px;margin:14px 0 0">Operators: scan the QR tag on the reel and you&rsquo;re signed in automatically &mdash; no password needed.</p>' +
     '</section>' +
+    (showBackendField() ?
     '<section class="card no-print">' +
       '<h2>API URL</h2>' +
       '<p class="muted" style="margin-top:0;font-size:10.5px">Only needs changing if this browser should point at a different backend.</p>' +
@@ -1692,7 +1911,7 @@ function viewLogin(){
         '<div class="fld" style="flex:1"><input id="loginApiUrl" value="'+esc(API_URL==DEFAULT_API_URL?'':API_URL)+'" placeholder="'+esc(DEFAULT_API_URL)+'"></div>' +
         '<button class="btn sm" id="loginSaveApiBtn" style="align-self:flex-end">Save</button>' +
       '</div>' +
-    '</section>' +
+    '</section>' : '') +
   '</div>';
 }
 
@@ -1719,7 +1938,8 @@ function bindLogin(){
   ['loginUser','loginPass'].forEach(function(id){
     E(id).addEventListener('keydown', function(ev){ if (ev.key === 'Enter') submit(); });
   });
-  E('loginSaveApiBtn').addEventListener('click', function(){
+  var loginSaveApiBtn = E('loginSaveApiBtn');
+  if (loginSaveApiBtn) loginSaveApiBtn.addEventListener('click', function(){
     var v = E('loginApiUrl').value.trim();
     if (v){ lsSet('srtp_api_url', v); API_URL = v; } else { lsDel('srtp_api_url'); API_URL = DEFAULT_API_URL; }
     toast('API URL saved');
@@ -2056,12 +2276,13 @@ function viewHomeAdmin(){
   '</section>' +
   '<section class="card no-print">' +
     '<h2>Settings</h2>' +
+    (showBackendField() ?
     '<div class="row">' +
       '<div class="fld" style="flex:1"><label>API URL (backend)</label>' +
         '<input id="apiUrlInput" value="'+esc(API_URL==DEFAULT_API_URL?'':API_URL)+'" placeholder="'+esc(DEFAULT_API_URL)+'"></div>' +
       '<button class="btn sm" id="saveApiBtn" style="align-self:flex-end">Save</button>' +
-    '</div>' +
-    '<div class="row" style="margin-top:8px">' +
+    '</div>' : '') +
+    '<div class="row"'+(showBackendField()?' style="margin-top:8px"':'')+'>' +
       '<div class="fld" style="flex:1"><label>Your name (used on entries)</label>' +
         '<input id="opNameInput" value="'+esc(getOperatorName())+'" placeholder="First L."></div>' +
       '<button class="btn sm" id="saveNameBtn" style="align-self:flex-end">Save</button>' +
@@ -2118,7 +2339,8 @@ function bindHome(){
 
   if (isAdmin()){
     E('newWoBtn').addEventListener('click', function(){ go('controllerNew', {workOrderCode:''}); });
-    E('saveApiBtn').addEventListener('click', function(){
+    var saveApiBtn = E('saveApiBtn');
+    if (saveApiBtn) saveApiBtn.addEventListener('click', function(){
       var v = E('apiUrlInput').value.trim();
       if (v){ lsSet('srtp_api_url', v); API_URL = v; } else { lsDel('srtp_api_url'); API_URL = DEFAULT_API_URL; }
       toast('API URL saved'); checkConnection();
@@ -3707,8 +3929,11 @@ function braiderDayKpisHtml(d){
   return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">Today</h3>' +
     '<div class="kpis">' +
       '<div class="kpi"><b>Produced</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft'+(d.Resets?' &middot; '+d.Resets+' reel reset'+(d.Resets===1?'':'s'):'')+'</i></div>' +
-      '<div class="kpi"><b>Running</b><span>'+fmtNum(d.RunningMin,0)+'</span><i>min</i></div>' +
-      '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'&mdash;')+
+      /* The same pair as the report, worded the same way. This tile used to show
+       * the percentage with a subtitle describing a bracketed duration that was
+       * not on screen — the two places must agree, since it is one machine. */
+      '<div class="kpi"><b>Uptime</b><span>'+fmtDur(braiderTotals(d).up)+'</span><i>making pipe</i></div>' +
+      '<div class="kpi"><b>Downtime</b><span>'+braiderDownShortHtml(d)+
         '</span><i>'+braiderDownSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Overall speed</b><span>'+fmtNum(d.SpeedOverallFtMin,2)+'</span><i>ft/min incl. downtime</i></div>' +
     '</div>' +
@@ -3744,59 +3969,148 @@ function unmonitoredNoteHtml(d, style){
  *
  * The PLC records that the line stopped, never why, so every entry without a
  * reason shows an open prompt rather than quietly reading as blank. */
-function braiderStopsHtml(d){
+function braiderStopRowHtml(s){
+  var isGap = (s.Kind === 'gap');
+  var isInf = (s.Kind === 'inferred');
+
+  /* An estimate has no start and no end - only a window it happened inside
+   * and a number of minutes. Showing its window in the same two columns as
+   * a measured stop's clock times would read as a 13-hour stop, so the row
+   * says the window outright and marks the duration as approximate. */
+  if (isInf){
+    return '<tr style="opacity:'+(s.Scheduled?'.5':'.75')+'">' +
+      '<td class="l muted" colspan="2">somewhere between ' +
+        esc(fmtStamp(s.Start)) + ' and ' + esc(fmtStamp(s.End)) + '</td>' +
+      '<td>~'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
+      '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
+      '<td class="l"><span class="pill" style="background:transparent;border:1px dashed var(--mut);color:var(--mut)">' +
+        'Estimated</span></td>' +
+      '<td class="l">'+downtimeReasonCellHtml(s)+'</td>' +
+    '</tr>';
+  }
+
+  var madeNote = (isGap && s.MadeDuringFt > 0.05)
+    ? ' <span class="muted" style="font-size:10px">(+'+fmtNum(s.MadeDuringFt,0)+' ft &mdash; it kept running)</span>'
+    : '';
+
+  return '<tr>' +
+    '<td class="l">'+esc(fmtStamp(s.Start))+'</td>' +
+    '<td class="l">'+(s.Open
+        ? '<span class="pill" style="background:var(--crit)">still '+(isGap?'off':'stopped')+'</span>'
+        : esc(fmtStamp(s.End)))+'</td>' +
+    '<td>'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
+    '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
+    '<td class="l"><span class="pill" style="background:'+(isGap?'var(--warn)':'var(--mut)')+'">' +
+      (isGap?'Off':'Stopped')+'</span>'+madeNote+'</td>' +
+    '<td class="l">'+downtimeReasonCellHtml(s)+'</td>' +
+  '</tr>';
+}
+
+/* Every downtime entry for the window, in one list, newest first. */
+function braiderAllStops(d){
   var rows = ((d && d.StopList) || [])
     .concat((d && d.GapList) || [])
     .concat((d && d.InferredList) || []);
-  if (!rows.length) return '';
   rows.sort(function(a,b){ return new Date(b.Start) - new Date(a.Start); });
+  return rows;
+}
 
-  var body = rows.map(function(s){
-    var isGap = (s.Kind === 'gap');
-    var isInf = (s.Kind === 'inferred');
-
-    /* An estimate has no start and no end - only a window it happened inside
-     * and a number of minutes. Showing its window in the same two columns as
-     * a measured stop's clock times would read as a 13-hour stop, so the row
-     * says the window outright and marks the duration as approximate. */
-    if (isInf){
-      var reasonI = downtimeReasonCellHtml(s);
-      return '<tr style="opacity:'+(s.Scheduled?'.5':'.75')+'">' +
-        '<td class="l muted" colspan="2">somewhere between ' +
-          esc(fmtStamp(s.Start)) + ' and ' + esc(fmtStamp(s.End)) + '</td>' +
-        '<td>~'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
-        '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
-        '<td class="l"><span class="pill" style="background:transparent;border:1px dashed var(--mut);color:var(--mut)">' +
-          'Estimated</span></td>' +
-        '<td class="l">'+reasonI+'</td>' +
-      '</tr>';
-    }
-    var reason = downtimeReasonCellHtml(s);
-
-    var madeNote = (isGap && s.MadeDuringFt > 0.05)
-      ? ' <span class="muted" style="font-size:10px">(+'+fmtNum(s.MadeDuringFt,0)+' ft &mdash; it kept running)</span>'
-      : '';
-
-    return '<tr>' +
-      '<td class="l">'+esc(fmtStamp(s.Start))+'</td>' +
-      '<td class="l">'+(s.Open
-          ? '<span class="pill" style="background:var(--crit)">still '+(isGap?'off':'stopped')+'</span>'
-          : esc(fmtStamp(s.End)))+'</td>' +
-      '<td>'+fmtDur(s.Minutes)+(s.Scheduled?' <span class="muted" style="font-size:9px">sched</span>':'')+'</td>' +
-      '<td>'+(s.FootageAtStop!==null&&s.FootageAtStop!==undefined?fmtNum(s.FootageAtStop,0):'&mdash;')+'</td>' +
-      '<td class="l"><span class="pill" style="background:'+(isGap?'var(--warn)':'var(--mut)')+'">' +
-        (isGap?'Off':'Stopped')+'</span>'+madeNote+'</td>' +
-      '<td class="l">'+reason+'</td>' +
-    '</tr>';
-  }).join('');
-
+/* The three totals that answer "how did the line do", in one place.
+ *
+ * Uptime is what the agent watched running plus what the estimates imply ran:
+ * a reconstructed stretch has both halves, hours down and hours making pipe, and
+ * counting only the down half would report a reel that produced 3,000 ft as
+ * having barely run at all.
+ *
+ * Downtime is reported as the whole clock with the operational part in brackets,
+ * because the two get used for different things and neither one replaces the
+ * other. The total is what a shift lost end to end; the bracketed figure is what
+ * it lost when it was supposed to be producing, which is the number worth chasing.
+ * Reporting only the total makes a normal day with a lunch break look terrible;
+ * reporting only the bracket makes sixteen hours of silence disappear. */
+function braiderTotals(d){
+  var sched = Number(d.ScheduledMin) || 0;
+  var off   = Number(d.OffMin);
+  if (isNaN(off))
+    off = (Number(d.StoppedMinFromStops)||0) + (Number(d.GapMin)||0) + (Number(d.InferredMin)||0);
   var counted = Number(d.CountedDownMin);
-  var sched   = Number(d.ScheduledMin) || 0;
-  var est     = Number(d.InferredMin)  || 0;
-  if (isNaN(counted)) counted = (Number(d.StoppedMin)||0) + (Number(d.GapMin)||0) + est - sched;
+  if (isNaN(counted)) counted = Math.max(off - sched, 0);
+  return {
+    up:      (Number(d.RunningMin)||0) + (Number(d.InferredRunningMin)||0),
+    off:     off,
+    counted: counted,
+    sched:   sched,
+    pct:     (d.DownPct === null || d.DownPct === undefined) ? null : Number(d.DownPct)
+  };
+}
 
-  return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">' +
-      'Downtime log</h3>' +
+/* "2h 4m (1h 12m operational)" — the headline, used in the KPI tile and again in
+ * the fold's heading so a shut log still reports the figure it is hiding. */
+function braiderDownShortHtml(d){
+  var t = braiderTotals(d);
+  return fmtDur(t.off) +
+    (t.sched > 0 ? ' <span class="muted" style="font-size:11px">(' + fmtDur(t.counted) + ')</span>' : '');
+}
+
+function braiderStopsHtml(d){
+  var all = braiderAllStops(d);
+  if (!all.length) return '';
+
+  /* Filters. Day first, because that is how a run gets discussed — "what went
+   * wrong Tuesday" — then reason, then what kind of entry it is. */
+  var fDay = rpFilter('brDay'), fReason = rpFilter('brReason'), fKind = rpFilter('brKind');
+  var KINDT = {stop: 'measured stops', gap: 'off / no contact', inferred: 'estimated'};
+  var rows = all.filter(function(s){
+    if (fDay && rpDayKey(s.Start) !== fDay) return false;
+    if (fReason && (fReason === '\u0000' ? !!s.ReasonCode : s.ReasonCode !== fReason)) return false;
+    if (fKind && (s.Kind || 'stop') !== fKind) return false;
+    return true;
+  });
+  var filtered = !!(fDay || fReason || fKind);
+
+  var bar = rpFilterBarHtml([
+    {key:'brDay',    label:'Day',    all:'whole run', options: rpDayOptions(all, function(r){ return r.Start; })},
+    {key:'brReason', label:'Reason', all:'any reason',
+     options: rpValueOptions(all, function(r){ return r.ReasonCode; }, 'no reason given')},
+    {key:'brKind',   label:'Kind',   all:'all kinds',
+     options: rpValueOptions(all, function(r){ return r.Kind || 'stop'; }).map(function(o){
+       var n = o.t.replace(/^[^(]*/, '');
+       return {v: o.v, t: (KINDT[o.v] || o.v) + ' ' + n};
+     })}
+  ], rows.length, all.length);
+
+  /* Day headings, so a multi-day run reads as days rather than one undivided
+   * column of timestamps. Pointless once a single day has been picked. */
+  var lastDay = null, body = '';
+  rows.forEach(function(s){
+    var k = rpDayKey(s.Start);
+    if (!fDay && k !== lastDay){
+      lastDay = k;
+      body += '<tr class="muted"><td class="l" colspan="6" style="padding-top:7px;' +
+        'font-size:10px;text-transform:uppercase;letter-spacing:.05em;border-top:1px solid var(--line)">' +
+        esc(rpDayLabel(k)) + '</td></tr>';
+    }
+    body += braiderStopRowHtml(s);
+  });
+
+  /* Totals describe whatever is on screen. A server total under a filtered table
+   * would be a footer about rows the reader cannot see, and the percentage is a
+   * whole-run figure that means nothing over a subset, so it is dropped rather
+   * than recomputed against a denominator that was never narrowed. */
+  var t = braiderTotals(d), counted = t.counted, sched = t.sched, pctNote;
+  if (filtered){
+    counted = 0; sched = 0;
+    rows.forEach(function(s){
+      var m = Number(s.Minutes) || 0;
+      if (s.Scheduled) sched += m; else counted += m;
+    });
+    pctNote = 'of the ' + rows.length + ' row' + (rows.length === 1 ? '' : 's') + ' shown';
+  } else {
+    pctNote = (t.pct !== null) ? fmtNum(t.pct,1) + '% of productive time' : '';
+  }
+
+  var est = Number(d.InferredMin) || 0;
+  var table = bar +
     '<table class="tbl"><thead><tr>' +
       '<th>Stopped at</th><th>Started again</th><th>Duration</th><th>At ft</th><th>What</th><th>Reason</th>' +
     '</tr></thead><tbody>'+body+'</tbody>' +
@@ -3804,26 +4118,34 @@ function braiderStopsHtml(d){
      * what the line lost when it was supposed to be producing. Scheduled time
      * is lunch and the end of shift: real hours, not a failure, and excluded
      * from the percentage rather than hidden. */
-    '<tfoot><tr><td class="l" colspan="2"><b>Counted downtime</b></td>' +
+    '<tfoot><tr><td class="l" colspan="2"><b>' +
+        (filtered ? 'Unscheduled, rows shown' : 'Counted downtime') + '</b></td>' +
       '<td><b>'+fmtDur(counted)+'</b></td><td></td>' +
-      '<td class="l muted" colspan="2">' +
-        (d.DownPct !== null && d.DownPct !== undefined ? fmtNum(d.DownPct,1)+'% of productive time' : '') +
-      '</td></tr>' +
+      '<td class="l muted" colspan="2">'+esc(pctNote)+'</td></tr>' +
     (sched > 0
       ? '<tr><td class="l muted" colspan="2">Scheduled (not counted)</td>' +
         '<td class="muted">'+fmtDur(sched)+'</td><td></td>' +
         // Named from the rows themselves. Spelling out a fixed list here
         // would go stale the moment the setting changes, and quietly claim
         // the total was made of things it was not.
-        '<td class="l muted" colspan="2">'+esc(scheduledReasonsIn(rows).join(', '))+'</td></tr>'
+        '<td class="l muted" colspan="2">'+esc(scheduledReasonsIn(filtered ? rows : all).join(', '))+'</td></tr>'
       : '') +
     '</tfoot></table>' +
-    (est > 0
+    (est > 0 && (!filtered || fKind === 'inferred' || !fKind)
       ? '<div class="muted" style="font-size:10px;margin-top:4px">Estimated rows are not measurements. ' +
         'No agent was running for that part of the run, so the downtime is worked out from the pipe made ' +
         'between two OD checks against a line speed of ' + fmtNum(estAssumedSpeed(d),1) + ' ft/min. ' +
         'Each gives minutes somewhere inside its window, not a time the machine switched off.</div>'
       : '');
+
+  /* Folded, and shut unless somebody opens it. The log is the evidence behind the
+   * summary above, not the summary itself — thirteen rows of timestamps were the
+   * first thing the braider block said, which buried the figures that matter. */
+  return rpFold('rpBrStops',
+    'Downtime log',
+    table,
+    all.length + ' entr' + (all.length === 1 ? 'y' : 'ies') + ' · ' + fmtDur(t.off),
+    true);
 }
 
 /* The divisor every estimate was computed with. Stored per row so an old
@@ -3850,12 +4172,13 @@ function scheduledReasonsIn(rows){
  * names the scheduled time rather than letting it disappear: a figure that
  * silently drops 14 hours is worse than one that never had them. */
 function braiderDownSubHtml(d){
-  var counted = Number(d.CountedDownMin);
-  if (isNaN(counted)) counted = Number(d.StoppedMin) || 0;
+  var t = braiderTotals(d);
   var n = (Number(d.Stops)||0) + (Number(d.Gaps)||0) + (Number(d.Inferred)||0);
-  var sched = Number(d.ScheduledMin) || 0;
-  return fmtNum(counted,0) + ' min in ' + n + ' stop' + (n === 1 ? '' : 's') +
-    (sched > 0 ? ' &middot; ' + fmtNum(sched,0) + ' min scheduled, not counted' : '');
+  /* The bracket in the value above is only legible if something says what it is.
+   * "(1h 12m)" next to a bigger number could as easily be the scheduled part. */
+  return (t.sched > 0 ? 'total (unscheduled) &middot; ' : '') +
+    n + ' stop' + (n === 1 ? '' : 's') +
+    (t.pct !== null ? ' &middot; ' + fmtNum(t.pct,1) + '% down' : '');
 }
 
 /* The reason cell, for all three kinds of entry.
@@ -4000,6 +4323,10 @@ function bindBraiderLive(){
       .catch(function(err){ pickBtn.disabled = false; if (!err.sessionExpired) toast(err.message, true); });
   });
 
+  // The live card draws the same downtime log the report does, folds and filters
+  // included, so it binds the same three things.
+  bindFolds(E('brLiveRoot'));
+  bindRpFilters(E('brLiveRoot'));
   bindDowntimeReasons(E('brLiveRoot'));
 }
 
@@ -6751,7 +7078,11 @@ function rpBraiderHtml(data){
   return '<div class="kpis" style="margin-bottom:6px">' +
       '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft counted by the machine</i></div>' +
       '<div class="kpi"><b>Line speed</b><span>'+fmtNum(d.SpeedRunningFtMin,2)+'</span><i>ft/min while running</i></div>' +
-      '<div class="kpi"><b>Downtime</b><span>'+(d.DownPct!==null&&d.DownPct!==undefined?fmtNum(d.DownPct,1)+'%':'—')+
+      /* Uptime and downtime side by side, in hours, before the percentage. The
+       * percentage alone never said how long anything took, and "23.1%" of an
+       * unstated base is not a figure anyone can check against a shift. */
+      '<div class="kpi"><b>Uptime</b><span>'+fmtDur(braiderTotals(d).up)+'</span><i>making pipe</i></div>' +
+      '<div class="kpi"><b>Downtime</b><span>'+braiderDownShortHtml(d)+
         '</span><i>'+braiderDownSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(d.AngleDeg,2)+'</span><i>deg &middot; pitch '+fmtNum(d.PitchMin,3)+'</i></div>' +
     '</div>' +
@@ -6849,9 +7180,28 @@ function rpTimeSourceCell(r){
 }
 
 function rpReadingsTableHtml(readings, sec, wo){
-  var rows = readings.filter(function(r){ return r.Section === sec; })
+  var all = readings.filter(function(r){ return r.Section === sec; })
     .sort(function(a,b){ return new Date(a.Timestamp) - new Date(b.Timestamp); });
-  if (!rows.length) return '<p class="muted">No readings logged.</p>';
+  if (!all.length) return '<p class="muted">No readings logged.</p>';
+
+  /* Filtered per section, with its own keys: picking Tuesday on the braidline
+   * must not silently narrow the baseline table further down the page. */
+  var kd = 'rd'+sec+'Day', ko = 'rd'+sec+'Op', kt = 'rd'+sec+'Type';
+  var fDay = rpFilter(kd), fOp = rpFilter(ko), fType = rpFilter(kt);
+  var rows = all.filter(function(r){
+    if (fDay && rpDayKey(r.Timestamp) !== fDay) return false;
+    if (fOp && (fOp === '\u0000' ? !!r.Operator : r.Operator !== fOp)) return false;
+    if (fType && r.Type !== fType) return false;
+    return true;
+  });
+  var bar = rpFilterBarHtml([
+    {key:kd, label:'Day',      all:'whole run',  options: rpDayOptions(all, function(r){ return r.Timestamp; })},
+    {key:kt, label:'Type',     all:'all types',  options: rpValueOptions(all, function(r){ return r.Type; })},
+    {key:ko, label:'Operator', all:'everyone',   options: rpValueOptions(all, function(r){ return r.Operator; }, 'unnamed')}
+  ], rows.length, all.length);
+  if (!rows.length)
+    return bar + '<p class="muted">No readings match this filter. ' + all.length +
+      ' logged for ' + esc(sec) + '.</p>';
 
   var manual = rows.filter(function(r){ return r.TimeSource === 'Manual'; });
   var banner = manual.length
@@ -6860,7 +7210,7 @@ function rpReadingsTableHtml(readings, sec, wo){
       ' time entered by hand rather than stamped by the app.</p>'
     : '';
 
-  return '<table style="margin-top:6px"><thead><tr><th class="l">Time</th><th class="l">Operator</th>' +
+  return bar + '<table style="margin-top:6px"><thead><tr><th class="l">Time</th><th class="l">Operator</th>' +
       '<th>Type</th><th>Value</th><th>Footage</th><th>In tol</th><th class="l">Time entered</th><th class="l">Void</th></tr></thead><tbody>' +
     rows.map(function(r){
       var tol = r.InTol === true || r.InTol === 'TRUE' ? '<span class="ok">yes</span>'
@@ -7049,14 +7399,14 @@ function rpProblemCardHtml(p){
 
 /* Stats and a trend chart for one measurement type. Written once so pitch is presented
  * exactly like OD rather than as a lesser, differently-shaped afterthought. */
-function rpMeasureBlockHtml(series, label, tt, problems){
+function rpMeasureBlockHtml(series, label, tt, problems, bare){
   if (!series.length) return '';
   var vals = series.map(function(r){ return Number(r.Value); });
   var real = vals.filter(function(v){ return !isLikelyTypo(v, tt); });
   var typos = vals.length - real.length;
   if (!real.length) real = vals;
 
-  return '<h3 style="margin-top:16px">'+esc(label)+'</h3>' +
+  return (bare ? '' : '<h3 style="margin-top:16px">'+esc(label)+'</h3>') +
     '<div class="kpis"><div class="kpi"><b>'+esc(label)+' readings</b><span>'+series.length+'</span>' +
       (typos ? '<i class="suspect">'+typos+' look like typos</i>' : '') + '</div>' +
     '<div class="kpi"><b>Min</b><span>'+Math.min.apply(null,real)+'"</span></div>' +
@@ -7093,7 +7443,11 @@ function rpMeasureBlockHtml(series, label, tt, problems){
  * tick reports 2,758 lb consumed, so a move only counts once it has reversed by
  * more than the deadband.
  */
-function rpScaleConsumptionHtml(data, sec){
+/* `bare` drops the block's own <h3>, for callers that wrap it in a fold whose
+ * heading already says this. The button cannot go in a fold heading — the heading
+ * is the toggle, so a button inside it would save a weight and collapse the block
+ * in one click — hence it moves to the top of the body instead. */
+function rpScaleConsumptionHtml(data, sec, bare){
   var segs = (data.scaleSegments || {})[sec] || {};
   var keys = Object.keys(segs);
   /* The other half of the same silence. A scale that exists and is switched on
@@ -7103,7 +7457,7 @@ function rpScaleConsumptionHtml(data, sec){
   if (!keys.length){
     var avail = (STATE.scales || []).filter(function(s){ return s.Active && s.Section === sec; });
     if (!avail.length) return '';
-    return '<h3 style="margin-top:16px">Material consumed this reel</h3>' +
+    return (bare ? '' : '<h3 style="margin-top:16px">Material consumed this reel</h3>') +
       '<p class="suspect" style="margin:4px 0 0;font-size:11px">No scale was ticked for ' +
       esc(sec) + ' on work order <b>' + esc(data.pipe && data.pipe.WorkOrderCode || '') + '</b>, ' +
       'so nothing was weighed on this reel — there is no start weight and no consumption to ' +
@@ -7127,14 +7481,15 @@ function rpScaleConsumptionHtml(data, sec){
   };
 
   var status = pipe[prefix+'_Status'];
-  var html = '<h3 style="margin-top:16px">Material consumed this reel' +
-    /* Scoped to the section rather than one button at the top of the page: the
-     * report covers all three, and a weight saved against the wrong one is worse
-     * than no weight at all. */
-    (status !== 'Complete'
-      ? ' <button class="btn sm no-print" data-markweight="'+esc(sec)+'" style="margin-left:8px;vertical-align:middle">Save weight now</button>'
-      : '') +
-    '</h3>';
+  /* Scoped to the section rather than one button at the top of the page: the
+   * report covers all three, and a weight saved against the wrong one is worse
+   * than no weight at all. */
+  var markBtn = (status !== 'Complete')
+    ? '<button class="btn sm no-print" data-markweight="'+esc(sec)+'" style="margin-left:8px;vertical-align:middle">Save weight now</button>'
+    : '';
+  var html = bare
+    ? (markBtn ? '<div style="margin:2px 0 6px">'+markBtn+'</div>' : '')
+    : '<h3 style="margin-top:16px">Material consumed this reel ' + markBtn + '</h3>';
 
   keys.forEach(function(k){
     var r = segs[k] || {};
@@ -7233,7 +7588,27 @@ function rpScaleConsumptionHtml(data, sec){
        * has to be kept in step with the database by hand, and a kind added there
        * but missed here would print a refill as a loss — the data already says
        * which way the weight went. */
-      var segRows = (f.Cycles || []).map(function(s){
+      /* Filtered per scale, not per section: two gaylords on one line have
+       * separate histories and narrowing one has nothing to say about the other. */
+      var ck    = 'wc'+sec+(f.Serial || f.Label || '');
+      var ckD   = ck+'Day', ckK = ck+'Kind';
+      var cAll  = f.Cycles || [];
+      var cfD   = rpFilter(ckD), cfK = rpFilter(ckK);
+      var cRows = cAll.filter(function(s){
+        if (cfD && rpDayKey(s.From) !== cfD) return false;
+        if (cfK && s.Kind !== cfK) return false;
+        return true;
+      });
+      var cBar = rpFilterBarHtml([
+        {key:ckD, label:'Day',  all:'whole run', options: rpDayOptions(cAll, function(s){ return s.From; })},
+        {key:ckK, label:'What', all:'everything',
+         options: rpValueOptions(cAll, function(s){ return s.Kind; }).map(function(o){
+           var n = o.t.replace(/^[^(]*/, '');
+           return {v: o.v, t: ((KIND[o.v] && KIND[o.v].t) || o.v) + ' ' + n};
+         })}
+      ], cRows.length, cAll.length);
+
+      var segRows = cRows.map(function(s){
         var k    = KIND[s.Kind] || {t: s.Kind, c:''};
         var a    = num(s.Start), b = num(s.End), amt = num(s.Amount);
         var says = (a === null || b === null)
@@ -7246,7 +7621,10 @@ function rpScaleConsumptionHtml(data, sec){
             : (b > a ? '+' : '&minus;') + round4(amt) + ' lb') + '</td>' +
           '<td class="l">' + esc(fmtSpan(s.From, s.To)) + '</td></tr>';
       }).join('');
-      if (!segRows) return;
+      /* Tested against the whole set, not the filtered one. Returning early
+       * because a filter emptied the table would take the filter's own controls
+       * off the page with it, leaving no way to widen it again. */
+      if (!cAll.length) return;
 
       /* The one-line version, for whoever is not going to read the table. */
       var recap = (f.Cycles || []).filter(function(s){
@@ -7270,14 +7648,36 @@ function rpScaleConsumptionHtml(data, sec){
           : '') +
         (recap.length ? '<p class="muted" style="margin:0 0 6px;font-size:11px">' +
           esc(recap.join('; ')) + '.</p>' : '') +
+        cBar +
         '<table class="tbl"><thead><tr><th>#</th><th class="l">What happened</th>' +
         '<th>Change</th><th class="l">When</th></tr></thead><tbody>' +
-        segRows + '</tbody></table>';
+        segRows +
+        (segRows ? '' : '<tr><td class="l muted" colspan="4">Nothing matches this filter.</td></tr>') +
+        '</tbody></table>';
     });
   });
 
   if (marks.length){
+    var mkD = 'wm'+sec+'Day', mkS = 'wm'+sec+'Scale', mkO = 'wm'+sec+'Op';
+    var mfD = rpFilter(mkD), mfS = rpFilter(mkS), mfO = rpFilter(mkO);
+    var mAll = marks;
+    marks = mAll.filter(function(e){
+      if (mfD && rpDayKey(e.Timestamp) !== mfD) return false;
+      if (mfS && e.ScaleKey !== mfS) return false;
+      if (mfO && (mfO === '\u0000' ? !!e.Operator : e.Operator !== mfO)) return false;
+      return true;
+    });
     html += '<div class="muted" style="margin:12px 0 4px">Weights saved by hand</div>' +
+      rpFilterBarHtml([
+        {key:mkD, label:'Day',   all:'whole run', options: rpDayOptions(mAll, function(e){ return e.Timestamp; })},
+        {key:mkS, label:'Scale', all:'all scales',
+         options: rpValueOptions(mAll, function(e){ return e.ScaleKey; }).map(function(o){
+           var n = o.t.replace(/^[^(]*/, '');
+           return {v: o.v, t: ((segs[o.v] && segs[o.v].Label) || scaleLabel(o.v) || o.v) + ' ' + n};
+         })},
+        {key:mkO, label:'By',    all:'everyone',
+         options: rpValueOptions(mAll, function(e){ return e.Operator; }, 'unnamed')}
+      ], marks.length, mAll.length) +
       '<table class="tbl"><thead><tr><th class="l">Time</th><th class="l">Scale</th><th>Weight</th>' +
       '<th class="l">Label</th><th class="l">By</th></tr></thead><tbody>' +
       marks.map(function(e){
@@ -7287,13 +7687,16 @@ function rpScaleConsumptionHtml(data, sec){
         return '<tr><td class="l">' + esc(fmtTime(e.Timestamp)) + '</td><td class="l">' + esc(lbl) + '</td>' +
           '<td class="num">' + wv(e.Lb, e.Stale) + '</td><td class="l">' + esc(e.Label || '') + '</td>' +
           '<td class="l">' + esc(e.Operator || '') + '</td></tr>';
-      }).join('') + '</tbody></table>';
+      }).join('') +
+      (marks.length ? ''
+        : '<tr><td class="l muted" colspan="5">No saved weights match this filter.</td></tr>') +
+      '</tbody></table>';
   }
 
   return html;
 }
 
-function rpScaleWeightsHtml(series, wo){
+function rpScaleWeightsHtml(series, wo, bare){
   var withF = series.filter(function(r){
     return r.Footage !== null && r.Footage !== undefined && r.Footage !== '' &&
            r.ScaleWeights && Object.keys(r.ScaleWeights).length;
@@ -7307,7 +7710,7 @@ function rpScaleWeightsHtml(series, wo){
   });
   if (!keys.length) return '';
 
-  var html = '<h3 style="margin-top:16px">Material consumption by footage</h3>';
+  var html = bare ? '' : '<h3 style="margin-top:16px">Material consumption by footage</h3>';
 
   keys.forEach(function(k){
     var label = '', material = '';
@@ -7394,14 +7797,15 @@ function rpSectionDetailHtml(data, sec){
    * but only OD was charted or summarised, so the pitch numbers went in and were never
    * looked at again. On a braider pitch is the measurement that tells you the braid angle
    * is drifting, which is exactly what a trend line is for. */
-  var pitchBlock = '';
+  var pitchBlock = '', pitchN = 0;
   if (sec === 'Braidline'){
     var pSeries = data.readings.filter(function(r){ return r.Section===sec && r.Type==='Pitch' && !isVoid(r); })
       .sort(function(a,b){ return new Date(a.Timestamp)-new Date(b.Timestamp); });
+    pitchN = pSeries.length;
     pitchBlock = rpMeasureBlockHtml(pSeries, 'Pitch',
       (wo.BR_TargetPitch!=='' && wo.BR_TargetPitch!==undefined && wo.BR_PitchTol!=='' && wo.BR_PitchTol!==undefined)
         ? {target:Number(wo.BR_TargetPitch), tol:Number(wo.BR_PitchTol)} : null,
-      chartProblems);
+      chartProblems, true);
   }
 
   var odBlock = series.length
@@ -7418,20 +7822,46 @@ function rpSectionDetailHtml(data, sec){
       odChartSvg(series, tt, chartProblems)
     : '<p class="muted">No OD readings logged for this section.</p>';
 
+  /* Every block in the card is a fold now.
+   *
+   * These cards were a single scroll of seven or eight blocks, and the ones people
+   * come here for — the chart, the consumption figures, the braider log — sat behind
+   * a hundred-row readings table. What opens by default is the summary end of each
+   * block; the logs behind them open on request and stay however they were left.
+   *
+   * Counts in the headings are the part that makes this usable: a shut fold saying
+   * only "Notes" tells the reader nothing about whether to open it. */
+  var nAll   = data.readings.filter(function(r){ return r.Section === sec; }).length;
+  var nNotes = (data.notes || []).filter(function(n){ return n.Section === sec; }).length;
+  var byFt   = rpScaleWeightsHtml(series, wo, true);
+  var cons   = rpScaleConsumptionHtml(data, sec, true);
+  var k      = 'rp' + sec;
+
   return '<section class="card rp-sec">' +
     '<h2>'+sec+' &mdash; measurements</h2>' +
-    odBlock +
-    pitchBlock +
-    '<h3 style="margin-top:14px">All readings</h3>' + rpReadingsTableHtml(data.readings, sec, wo) +
+    rpFold(k+'Od', 'OD &mdash; chart and summary', odBlock,
+           series.length ? plural(series.length, 'reading') : 'none logged', false) +
+    rpFold(k+'Pitch', 'Pitch &mdash; chart and summary', pitchBlock,
+           plural(pitchN, 'reading'), false) +
+    rpFold(k+'Rdg', 'All readings', rpReadingsTableHtml(data.readings, sec, wo),
+           plural(nAll, 'reading') + ' logged', true) +
     (sec !== 'Braidline'
-      ? '<h3 style="margin-top:14px">Wall thickness ('+pointCount(sec)+'-point)</h3>' +
-        (checks.length ? checksTableHtml(checks) + rpThicknessPointsHtml(sec, checks)
-                       : '<p class="muted">No thickness checks recorded.</p>')
+      ? rpFold(k+'Thk', 'Wall thickness ('+pointCount(sec)+'-point)',
+          (checks.length ? checksTableHtml(checks) + rpThicknessPointsHtml(sec, checks)
+                         : '<p class="muted">No thickness checks recorded.</p>'),
+          checks.length ? plural(checks.length, 'check') : 'none', true)
       : '') +
-    rpScaleConsumptionHtml(data, sec) +
-    rpScaleWeightsHtml(series, wo) +
-    (material.length ? '<h3 style="margin-top:14px">Material usage</h3>' + materialSummaryHtml(material) + materialTableHtml(material) : '') +
-    '<h3 style="margin-top:14px">Notes</h3>' + rpNotesHtml(data.notes || [], sec) +
+    rpFold(k+'Cons', 'Material consumed this reel', cons, '', false) +
+    rpFold(k+'ByFt', 'Material consumption by footage', byFt, '', true) +
+    (material.length
+      ? rpFold(k+'Mat', 'Material usage',
+          materialSummaryHtml(material) + materialTableHtml(material),
+          plural(material.length, 'entry', 'entries'), true)
+      : '') +
+    rpFold(k+'Notes', 'Notes', rpNotesHtml(data.notes || [], sec),
+           nNotes ? plural(nNotes, 'note') : 'none', true) +
+    // Problems stay out in the open. A reel with a reported problem must not be
+    // able to look clean because somebody collapsed the thing that said so.
     rpProblemsHtml(data.problemReports || [], sec) +
   '</section>';
 }
@@ -7517,6 +7947,10 @@ function renderReport(){
   // The report draws collapsible cards too. Without this its headings were inert: they
   // said "tap to open" and nothing happened.
   bindCollapsibles(root);
+  // The blocks inside those cards fold too, and the log filters above the tables
+  // are inert until bound — a dropdown that does nothing is worse than no dropdown.
+  bindFolds(root);
+  bindRpFilters(root);
   // Same story for the downtime log's reason controls: the report renders the
   // table, so it must bind it. The report is also the better place to do this
   // work — a shift's stops get classified sitting down, not at the machine.
