@@ -3928,7 +3928,7 @@ function braiderDayKpisHtml(d){
   if (!d || d.Samples === undefined) return '';
   return '<h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin:12px 0 6px">Today</h3>' +
     '<div class="kpis">' +
-      '<div class="kpi"><b>Produced</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft'+(d.Resets?' &middot; '+d.Resets+' reel reset'+(d.Resets===1?'':'s'):'')+'</i></div>' +
+      '<div class="kpi"><b>Produced</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>'+braiderProducedSubHtml(d)+'</i></div>' +
       /* The same pair as the report, worded the same way. This tile used to show
        * the percentage with a subtitle describing a bracketed duration that was
        * not on screen — the two places must agree, since it is one machine. */
@@ -4146,6 +4146,26 @@ function braiderStopsHtml(d){
     table,
     all.length + ' entr' + (all.length === 1 ? 'y' : 'ies') + ' · ' + fmtDur(t.off),
     true);
+}
+
+/* What the produced figure is made of, said on the tile.
+ *
+ * Produced is a SUM OF GAINS, not the counter reading, and the two part company
+ * whenever the counter goes backwards: the rollup reads a decrease as a new reel
+ * and keeps the old footage. That is right when a reel really was changed and
+ * badly wrong when the drop was a bad read, and the difference is invisible in a
+ * single number. LP1025 - 1 read 17,107 ft against a true 9,815 for a day because
+ * nothing on the page mentioned that a reset was in the total.
+ *
+ * So the tile now says when the figure spans a reset, and when samples were thrown
+ * away. Either one means "check this against the counter before you quote it". */
+function braiderProducedSubHtml(d){
+  var resets = Number(d.Resets) || 0;
+  var bad    = Number(d.InvalidReads) || 0;
+  var bits   = [];
+  if (resets > 0) bits.push('spans ' + plural(resets, 'reel reset'));
+  if (bad > 0)    bits.push(plural(bad, 'bad read') + ' ignored');
+  return bits.length ? bits.join(' &middot; ') : 'ft counted by the machine';
 }
 
 /* The divisor every estimate was computed with. Stored per row so an old
@@ -7076,7 +7096,7 @@ function rpBraiderHtml(data){
         esc(STATE.rpBraiderWhy) + '</p>'
       : '';
   return '<div class="kpis" style="margin-bottom:6px">' +
-      '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>ft counted by the machine</i></div>' +
+      '<div class="kpi"><b>Produced (PLC)</b><span>'+fmtNum(d.ProducedFt,1)+'</span><i>'+braiderProducedSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Line speed</b><span>'+fmtNum(d.SpeedRunningFtMin,2)+'</span><i>ft/min while running</i></div>' +
       /* Uptime and downtime side by side, in hours, before the percentage. The
        * percentage alone never said how long anything took, and "23.1%" of an
