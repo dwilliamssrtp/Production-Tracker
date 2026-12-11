@@ -7106,8 +7106,33 @@ function rpBraiderHtml(data){
         '</span><i>'+braiderDownSubHtml(d)+'</i></div>' +
       '<div class="kpi"><b>Braid angle</b><span>'+fmtNum(d.AngleDeg,2)+'</span><i>deg &middot; pitch '+fmtNum(d.PitchMin,3)+'</i></div>' +
     '</div>' +
-    unmonitoredNoteHtml(d, 'margin-bottom:6px') +
-    braiderStopsHtml(d);
+    unmonitoredNoteHtml(d, 'margin-bottom:6px');
+  /* The downtime log used to hang off the end of this block. It now lives in the
+   * Braidline measurements card, where the rest of the braider's own detail is:
+   * Run summary covers all three sections side by side, and a log that only ever
+   * applies to one of them does not belong in a comparison of the three. */
+}
+
+/* The downtime log for the Braidline measurements card.
+ *
+ * Says why there is no log rather than leaving a gap. Three different situations
+ * produce no table here — no braider linked, no samples in the window, or the
+ * rollup itself failed — and a card that silently omits the block reads as a
+ * machine that never stopped, which is the one wrong conclusion available. */
+function rpBraiderStopsBlockHtml(){
+  var d = STATE.rpBraiderDay;
+  if (d && d.Samples) {
+    var log = braiderStopsHtml(d);
+    if (log) return log;
+    return rpFold('rpBrStops', 'Downtime log',
+      '<p class="muted">No stops, gaps or estimates in this reel&rsquo;s braidline window.</p>',
+      'none', true);
+  }
+  if (STATE.rpBraiderWhy)
+    return rpFold('rpBrStops', 'Downtime log',
+      '<p class="muted">No downtime log &mdash; ' + esc(STATE.rpBraiderWhy) + '</p>',
+      'unavailable', true);
+  return '';
 }
 
 /* Fetched alongside the report rather than inside renderReport, because the
@@ -7863,6 +7888,9 @@ function rpSectionDetailHtml(data, sec){
            series.length ? plural(series.length, 'reading') : 'none logged', false) +
     rpFold(k+'Pitch', 'Pitch &mdash; chart and summary', pitchBlock,
            plural(pitchN, 'reading'), false) +
+    // Braider telemetry, so it sits with the braider's other detail rather than
+    // in Run summary, which compares all three sections.
+    (sec === 'Braidline' ? rpBraiderStopsBlockHtml() : '') +
     rpFold(k+'Rdg', 'All readings', rpReadingsTableHtml(data.readings, sec, wo),
            plural(nAll, 'reading') + ' logged', true) +
     (sec !== 'Braidline'
