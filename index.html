@@ -848,6 +848,10 @@ function supaRoute(action, a){
     case 'scaleDevices':      return ['api_scale_devices', {p_token: t}];
     case 'updateScaleDevice': return ['api_update_scale_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
     case 'deleteScaleDevice': return ['api_delete_scale_device', {p_token: t, p_id: a.id}];
+    /* Extruder line telemetry. Same shape as the braider: the collector posts to
+     * api_extruder_push with its own device key and no session. This is the read side. */
+    case 'extruderStatus': return ['api_extruder_status', {p_token: t}];
+
     /* Braider telemetry. The agent itself never calls these — it posts to
      * api_braider_push with its own device key and no session. These are the
      * read side, plus the admin that mints that key. */
@@ -2274,6 +2278,10 @@ function viewHomeAdmin(){
     '<p class="muted" style="margin-top:0">Controller: create a work order with reference targets from the MDS and recipe cards. A work order can hold several reels sharing the same targets — add each as its own reel afterward.</p>' +
     '<button class="btn pri" id="newWoBtn">+ New work order</button>' +
   '</section>' +
+  '<section class="card">' +
+    '<h2>Extruder line</h2>' +
+    '<div id="exLiveRoot"><p class="muted">Loading&hellip;</p></div>' +
+  '</section>' +
   '<section class="card no-print">' +
     '<h2>Settings</h2>' +
     (showBackendField() ?
@@ -2336,6 +2344,13 @@ function bindHome(){
   var codeInput = E('codeInput');
   if (codeInput) codeInput.addEventListener('keydown', function(ev){ if (ev.key==='Enter') lookupCode(codeInput.value.trim()); });
   E('saveNameBtn').addEventListener('click', function(){ setOperatorName(E('opNameInput').value.trim()); toast('Name saved'); });
+
+  // The card is only on the admin home, so guard rather than assume. 60 s: the
+  // panel only flushes its log every few minutes, so faster buys nothing.
+  if (E('exLiveRoot')){
+    loadExtruderLive();
+    pollEvery(loadExtruderLive, 60000);
+  }
 
   if (isAdmin()){
     E('newWoBtn').addEventListener('click', function(){ go('controllerNew', {workOrderCode:''}); });
@@ -3818,6 +3833,120 @@ function productionTimerCardHtml(wo, pipe, sec){
 /* The card appears on two pages that keep the reel in different places: the
  * operator view in STATE.pipe/STATE.workOrder, the dashboard reel detail in
  * STATE.pdData. Whoever renders the card sets STATE.braiderCtx first. */
+
+/* ===================== EXTRUDER LINE (live) =====================
+ *
+ * Two feeds arrive under one machine and are merged by api_extruder_status:
+ *   panel - barrel temperatures scraped off the C-more HMI's log files over
+ *           HTTP, once a minute. Needs nothing from the PLC.
+ *   plc   - footage and speed over Modbus. Empty until the Mod Start addresses
+ *           are assigned and transferred, so those fields stay blank for now.
+ *
+ * The panel flushes its log on its own schedule, so a reading is typically a
+ * few minutes behind the wall clock. That is the panel, not a stalled feed,
+ * which is why the age is shown rather than hidden. */
+function loadExtruderLive(){
+  if (pollBusy('extruder')) return Promise.resolve();
+  pollStart('extruder');
+  return apiGet('extruderStatus').then(function(d){
+    pollDone('extruder');
+    STATE.extruderError = null;
+    if (!pollChanged('extruder', d)) return;
+    STATE.extruder = d;
+    renderExtruderLive();
+  }).catch(function(err){
+    pollDone('extruder');
+    if (err && err.sessionExpired) return;
+    STATE.extruderError = err.message;
+    renderExtruderLive();
+  });
+}
+
+function renderExtruderLive(){
+  var host = E('exLiveRoot');
+  if (!host) return;
+  host.innerHTML = extruderLiveInnerHtml();
+}
+
+/* fmtRel does the wording for the whole app; this only decides whether the age
+ * is worth flagging. The panel flushes its log on its own schedule, so a quarter
+ * of an hour behind is ordinary - flagging that would cry wolf every day and
+ * teach people to ignore the colour. */
+function extruderAgeHtml(iso){
+  if (!iso) return '<span class="muted">&mdash;</span>';
+  var t = new Date(iso);
+  if (isNaN(t.getTime())) return '<span class="muted">&mdash;</span>';
+  var min = Math.round((Date.now() - t.getTime()) / 60000);
+  return '<span class="' + (min < 20 ? 'muted' : 'flag') + '">' + esc(fmtRel(iso)) + '</span>';
+}
+
+function extruderTempRowHtml(label, temps, keys){
+  var cells = '', any = false;
+  for (var i = 0; i < keys.length; i++){
+    var v = temps ? temps[keys[i]] : null;
+    if (v === null || v === undefined || v === ''){
+      cells += '<td class="muted">&mdash;</td>';
+    } else {
+      any = true;
+      cells += '<td>' + esc(Number(v).toFixed(0)) + '&deg;F</td>';
+    }
+  }
+  if (!any) return '';
+  // Pad to five so the 2.0 in and 1.25 in rows line up under the same zone headers
+  // instead of trailing off into empty table.
+  for (var p = keys.length; p < 5; p++) cells += '<td></td>';
+  return '<tr><th style="text-align:left;white-space:nowrap">' + esc(label) + '</th>' + cells + '</tr>';
+}
+
+function extruderLiveInnerHtml(){
+  if (STATE.extruderError) return '<p class="flag">' + esc(STATE.extruderError) + '</p>';
+  var d = STATE.extruder;
+  if (!d) return '<p class="muted">Loading&hellip;</p>';
+
+  var lines = d.lines || [];
+  if (!lines.length){
+    return '<p class="muted">Nothing has reported yet. Once the collector runs ' +
+           '<code>5 - Send panel logs to tracker.cmd</code> on the line laptop, the ' +
+           'barrel temperatures appear here.</p>';
+  }
+
+  var out = '';
+  for (var i = 0; i < lines.length; i++){
+    var L = lines[i];
+
+    var rows = '' +
+      extruderTempRowHtml('3.5 in', L.Temps, ['3.5_BL1','3.5_BL2','3.5_BL3','3.5_BL4','3.5_BL5']) +
+      extruderTempRowHtml('2.0 in', L.Temps, ['2.0_BL1','2.0_BL2','2.0_BL3']) +
+      extruderTempRowHtml('1.25 in', L.Temps, ['1.25_BL1','1.25_BL2','1.25_BL3']);
+
+    out +=
+      '<div' + (i ? ' style="margin-top:14px"' : '') + '>' +
+        '<div class="row" style="align-items:baseline;gap:10px">' +
+          '<b>' + esc(L.Machine || 'extruder line') + '</b>' +
+          '<span style="font-size:11px">Barrel temps ' + extruderAgeHtml(L.PanelAt) + '</span>' +
+        '</div>' +
+        (rows ?
+          '<table class="tbl" style="margin-top:6px">' +
+            '<thead><tr><th style="text-align:left">Barrel</th><th>Zone 1</th><th>Zone 2</th>' +
+            '<th>Zone 3</th><th>Zone 4</th><th>Zone 5</th></tr></thead>' +
+            '<tbody>' + rows + '</tbody></table>' :
+          '<p class="muted" style="margin:6px 0 0">No barrel temperatures yet.</p>') +
+        '<div class="row" style="margin-top:8px;gap:18px;flex-wrap:wrap">' +
+          '<div class="kpi"><b>Footage</b><span>' +
+            (L.FootageFt === null || L.FootageFt === undefined
+              ? '<span class="muted">needs the PLC</span>'
+              : esc(Number(L.FootageFt).toFixed(0)) + ' ft') + '</span></div>' +
+          '<div class="kpi"><b>Line speed</b><span>' +
+            (L.SpeedFpm === null || L.SpeedFpm === undefined
+              ? '<span class="muted">needs the PLC</span>'
+              : esc(Number(L.SpeedFpm).toFixed(1)) + ' fpm') + '</span></div>' +
+          (!L.PlcAt ? '' :
+            '<div class="kpi"><b>PLC feed</b><span>' + extruderAgeHtml(L.PlcAt) + '</span></div>') +
+        '</div>' +
+      '</div>';
+  }
+  return out;
+}
 function braiderCtx(){
   return STATE.braiderCtx || {pipeCode: STATE.pipeCode, wo: STATE.workOrder};
 }
