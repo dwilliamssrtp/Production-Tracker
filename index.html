@@ -367,6 +367,14 @@
     #printTag,#printTag *{visibility:visible;}
     #printTag{display:block;position:absolute;top:0;left:0;}
 
+    /* The burst certificate prints from its own block, for the same reason the report
+       flips #app: these rules assume the reel tag is the only thing that ever prints. */
+    body.printing-burst #printTag{display:none;}
+    body.printing-burst #printBurst,body.printing-burst #printBurst *{visibility:visible;}
+    body.printing-burst #printBurst{display:block;position:absolute;top:0;left:0;width:100%;}
+    body.printing-burst #printBurst h2{break-after:avoid;page-break-after:avoid;}
+    body.printing-burst #printBurst table{break-inside:avoid;page-break-inside:avoid;}
+
     /* Printing a report flips which subtree is visible — the rules above are built
        around the reel tag being the only thing that ever prints. */
     body.printing-report #printTag{display:none;}
@@ -456,6 +464,7 @@
 <canvas id="scanCanvas" style="display:none"></canvas>
 
 <div id="printTag"></div>
+<div id="printBurst"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
@@ -561,6 +570,12 @@ var AUTH = {
 try { AUTH.account = JSON.parse(lsGet('srtp_account') || 'null'); } catch (e) { AUTH.account = null; }
 
 function isAdmin(){ return !!(AUTH.account && AUTH.account.role === 'Admin'); }
+/* Quality is a third role, added for burst testing. It is deliberately narrow: it can
+ * reach a reel and sign a burst test, and the server refuses everything else it might
+ * try — see the _require lists in supabase/21_burst_tests.sql. Checking for it by name
+ * rather than "not Admin" matters, because an Operator must NOT be able to sign. */
+function isQuality(){ return !!(AUTH.account && AUTH.account.role === 'Quality'); }
+function canSignBurst(){ return isAdmin() || isQuality(); }
 function isOperator(){ return !!(AUTH.account && AUTH.account.role === 'Operator'); }
 function isSignedIn(){ return !!(AUTH.token && AUTH.account); }
 
@@ -750,6 +765,22 @@ function supaRoute(action, a){
     case 'ping':                   return ['api_ping', {p_token: t}];
     case 'pulse':                  return ['api_pulse', {p_token: t}];
     case 'getPipe':                return ['api_get_pipe', {p_token: t, p_pipe_code: a.pipeCode}];
+
+    /* Burst tests. These are the only api_ calls keyed on something other than a reel —
+     * a braid lot — so a null pipeCode here is normal, not a missing argument. */
+    case 'listBurstTests':         return ['api_list_burst_tests', {
+      p_token: t, p_braid_lot: a.braidLot || null, p_pipe_code: a.pipeCode || null,
+      p_work_order_code: a.workOrderCode || null, p_id: a.id || null,
+      p_limit: a.limit || 50}];
+    case 'listBurstDesigns':       return ['api_list_burst_designs', {p_token: t}];
+    case 'getBurstSeries':         return ['api_get_burst_series', {p_token: t, p_id: a.id}];
+    case 'saveBurstTest':          return ['api_save_burst_test', {
+      p_token: t, p_id: a.id || null, p_data: a.data || {}}];
+    case 'signBurstTest':          return ['api_sign_burst_test', {
+      p_token: t, p_id: a.id, p_verdict: a.verdict, p_notes: a.notes || ''}];
+    case 'unsignBurstTest':        return ['api_unsign_burst_test', {
+      p_token: t, p_id: a.id, p_reason: a.reason}];
+    case 'deleteBurstTest':        return ['api_delete_burst_test', {p_token: t, p_id: a.id}];
     case 'getWorkOrderInfo':       return ['api_get_work_order_info', {p_token: t, p_code: a.code}];
     case 'dashboard':              return ['api_dashboard', {p_token: t, p_include_historical: !!a.includeHistorical}];
     case 'getOperatorKey':         return ['api_get_operator_key', {p_token: t}];
@@ -1780,6 +1811,10 @@ function firstOpenSection(pipe){
 }
 
 function applyPipeData(data){
+  // Burst tests are fetched per reel but are not part of this payload, so a reel change
+  // has to clear them — otherwise the Burst tab would open showing the last reel's tests,
+  // and an unsaved draft would follow you onto a reel it was never about.
+  if (STATE.pipe && data.pipe && String(STATE.pipe.PipeCode) !== String(data.pipe.PipeCode)) burstReset();
   STATE.pipe = data.pipe; STATE.workOrder = data.workOrder; STATE.siblingPipes = data.siblingPipes || [];
   STATE.readings = data.readings; STATE.thicknessChecks = data.thicknessChecks;
   STATE.notes = data.notes; STATE.photos = data.photos; STATE.materialUsage = data.materialUsage || [];
@@ -1858,10 +1893,15 @@ function renderNav(){
   var navActive = STATE.view === 'timers' ? 'timers' :
                   STATE.view === 'admin' ? 'admin' :
                   STATE.view === 'reports' ? 'reports' :
+                  STATE.view === 'burst' ? 'burst' :
                   (dashLike ? 'dashboard' : 'home');
+  // Quality exists to sign burst tests, so that screen is its home rather than a reel
+  // lookup it has no reason to use.
   var items = isAdmin()
-    ? [['home','Home'], ['dashboard','Dashboard'], ['reports','Reports'], ['timers','Timers'], ['admin','Admin']]
-    : [['home','Open a reel']];
+    ? [['home','Home'], ['dashboard','Dashboard'], ['reports','Reports'], ['timers','Timers'], ['burst','Burst tests'], ['admin','Admin']]
+    : isQuality()
+    ? [['burst','Burst tests'], ['home','Open a reel']]
+    : [['home','Open a reel'], ['burst','Burst tests']];
   nav.innerHTML =
     items.map(function(it){
       return '<button data-nav="'+it[0]+'"'+(it[0]===navActive?' class="active"':'')+'>'+esc(it[1])+'</button>';
@@ -1876,6 +1916,9 @@ function render(){
   // Ctrl+P anywhere else would print whichever reel's tag was last opened; bindTagPrinted
   // refills it for the view that actually wants it.
   if (STATE.view !== 'tagPrinted') E('printTag').innerHTML = '';
+  // Same reasoning for the burst certificate block: it is filled only for the moment the
+  // print dialog is open, so a Ctrl+P elsewhere never prints a stale certificate.
+  if (!document.body.classList.contains('printing-burst')) E('printBurst').innerHTML = '';
   var app = E('app');
   if (STATE.view === 'login') app.innerHTML = viewLogin();
   else if (STATE.view === 'admin') app.innerHTML = viewAdmin();
@@ -1891,6 +1934,7 @@ function render(){
   else if (STATE.view === 'woDashboard') app.innerHTML = viewWoDashboard();
   else if (STATE.view === 'pipeDetail') app.innerHTML = viewPipeDetail();
   else if (STATE.view === 'timers') app.innerHTML = viewTimers();
+  else if (STATE.view === 'burst') app.innerHTML = viewBurst();
   else if (STATE.view === 'tv') app.innerHTML = viewTV();
   bindView();
 }
@@ -1931,7 +1975,8 @@ function bindLogin(){
         setAuth(res.token, res.account);
         STATE.loginError = '';
         checkConnection();
-        go('home');
+        // Quality signs burst tests; the reel lookup is not where its shift starts.
+        go(isQuality() ? 'burst' : 'home');
       })
       .catch(function(err){
         STATE.loginError = err.message || 'Could not sign in.';
@@ -2084,7 +2129,7 @@ function renderAdmin(){
       '<td class="l">'+esc(a.username)+'</td>' +
       '<td class="l">'+esc(a.name)+'</td>' +
       '<td><select data-acct-role="'+esc(a.accountId)+'">' +
-        ['Admin','Operator'].map(function(r){
+        ['Admin','Operator','Quality'].map(function(r){
           return '<option'+(r===a.role?' selected':'')+'>'+r+'</option>';
         }).join('') +
       '</select></td>' +
@@ -2137,7 +2182,7 @@ function renderAdmin(){
     '<div class="grid g4">' +
       '<div class="fld"><label>Username</label><input id="na_user" autocapitalize="none"></div>' +
       '<div class="fld"><label>Name</label><input id="na_name"></div>' +
-      '<div class="fld"><label>Role</label><select id="na_role"><option>Admin</option><option>Operator</option></select></div>' +
+      '<div class="fld"><label>Role</label><select id="na_role"><option>Admin</option><option>Operator</option><option>Quality</option></select></div>' +
       '<div class="fld"><label>Password (min 6)</label><input id="na_pass" type="text"></div>' +
     '</div>' +
     '<div class="row" style="margin-top:10px"><button class="btn pri" id="addAcctBtn">Create login</button></div>' +
@@ -3677,11 +3722,15 @@ function viewOperator(){
       var st = pipe[(s==='Baseline'?'BL':s==='Braidline'?'BR':'CV')+'_Status'];
       return '<button data-sec="'+s+'" class="'+(s===sec?'active':'')+'">'+s+' '+pillHtml(st)+'</button>';
     }).join('') +
+    '<button data-sec="Burst" class="'+(sec==='Burst'?'active':'')+'">Burst Test</button>' +
     '<button data-sec="Problems" class="'+(sec==='Problems'?'active':'')+'">Report Problem'+(openProblems?' <span class="pill" style="background:var(--crit)">'+openProblems+'</span>':'')+'</button>' +
   '</div>';
 
   if (sec === 'Setup') return header + setupReferenceHtml(wo);
   if (sec === 'Problems') return header + problemReportTabHtml();
+  // Burst tests sit beside the three production sections rather than inside one: the test
+  // destroys a sample of a braid lot, which is upstream of all three.
+  if (sec === 'Burst') return header + burstTabHtml(pipe, wo);
 
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
   var status = pipe[prefix+'_Status'];
@@ -4683,7 +4732,9 @@ function targetLineHtml(wo, sec, what){
     push('line speed', wo[p+'_LineSpeed'], null, ' ft/min');
   } else {
     push('wall', wo[p+'_TargetWall'], null, '"');
-    push('ID', wo[p+'_TargetID'], null, '"');
+    // No computed ID at Coverline, so no target to compare one against — the bore is
+    // whatever Baseline made it. The recipe's CV target ID still shows on the reference.
+    if (computesId(sec)) push('ID', wo[p+'_TargetID'], null, '"');
     push('OD', wo[p+'_TargetOD'], wo[p+'_ODTol'], '"');
   }
 
@@ -4889,8 +4940,21 @@ function isMultilayer(wo, sec){
   return sec === 'Baseline' && String((wo || {}).BL_Layers || '') === '2';
 }
 
+/* Coverline never computes an ID.
+ *
+ * The bore is set at Baseline and the cover is extruded over finished pipe, so Coverline's
+ * ID is the Baseline ID by definition — nothing Coverline does can change it. OD and wall
+ * thickness DO change there (that is the cover), so those are still measured; it is only
+ * the OD - 2 x avg arithmetic that is meaningless, because the "wall" being averaged is
+ * the cover, not the bore wall. Showing it would hand the operator a number that is not
+ * the pipe's ID and invite them to act on it. The server applies the same rule. */
+function computesId(sec){
+  return sec !== 'Coverline';
+}
+
 function thicknessCheckCardHtml(sec){
   var n = pointCount(sec);
+  var withId = computesId(sec);
   var multilayer = isMultilayer(STATE.workOrder, sec);
   var checks = STATE.thicknessChecks.filter(function(c){ return c.Section===sec; })
     .sort(function(a,b){ return new Date(b.Timestamp)-new Date(a.Timestamp); });
@@ -4911,24 +4975,28 @@ function thicknessCheckCardHtml(sec){
     thicknessClockHtml(sec) +
     '<div class="kpis" style="margin-top:10px">' +
       '<div class="kpi"><b>Avg wall</b><span id="tcAvg">&mdash;</span></div>' +
-      '<div class="kpi"><b>Computed ID (OD &minus; 2&times;avg)</b><span id="tcId">&mdash;</span></div>' +
+      (withId ? '<div class="kpi"><b>Computed ID (OD &minus; 2&times;avg)</b><span id="tcId">&mdash;</span></div>' : '') +
       '<div class="kpi"><b>Ovality (max&minus;min)</b><span id="tcOv">&mdash;</span></div>' +
       '<div class="kpi"><b>Points entered</b><span id="tcCount">0 / '+n+'</span></div>' +
     '</div>' +
     '<div class="row" style="margin-top:8px"><button class="btn pri" id="submitCheckBtn">Save thickness check</button></div>' +
-    (checks.length ? checksTableHtml(checks) : '<p class="muted">No thickness checks recorded yet.</p>'),
+    (checks.length ? checksTableHtml(checks, sec) : '<p class="muted">No thickness checks recorded yet.</p>'),
     countNote(checks.filter(function(c){ return !isVoid(c); }).length, 'check'));
 }
 
 // Shared by the operator's own list and the report, so the void cell adapts: an operator
 // gets a Void button that raises a request, the controller gets Approve / Reject.
-function checksTableHtml(checks){
+function checksTableHtml(checks, sec){
   // The column appears only where layers are actually recorded, so a single-layer job's
   // table looks exactly as it always has.
   var showLayer = checks.some(function(c){ return c.Layer; });
+  // Coverline has no computed ID at all, so the column goes rather than standing as a
+  // row of dashes. Old Coverline checks that still carry a stored ID are covered too.
+  var withId = computesId(sec || (checks[0] || {}).Section);
   return '<table style="margin-top:10px"><thead><tr><th class="l">Time</th><th>Position</th>' +
     (showLayer ? '<th class="l">Layer</th>' : '') +
-    '<th>Operator</th><th>OD</th><th>Avg wall</th><th>Computed ID</th><th>Ovality</th><th class="l">Void</th></tr></thead><tbody>' +
+    '<th>Operator</th><th>OD</th><th>Avg wall</th>' + (withId ? '<th>Computed ID</th>' : '') +
+    '<th>Ovality</th><th class="l">Void</th></tr></thead><tbody>' +
     checks.map(function(c){
       var voided = isVoid(c);
       // A layer check has no computed ID by design — the server leaves it null rather
@@ -4938,7 +5006,8 @@ function checksTableHtml(checks){
       return '<tr'+(voided?' class="voided"':'')+'><td class="l">'+esc(fmtTime(c.Timestamp))+'</td><td>'+esc(c.Position)+'</td>' +
         (showLayer ? '<td class="l">'+esc(c.Layer || 'Full wall')+'</td>' : '') +
         '<td>'+esc(c.Operator)+'</td>' +
-        '<td class="num">'+esc(c.OD)+'"</td><td class="num">'+esc(c.AvgThickness)+'"</td><td class="num">'+id+'</td><td class="num">'+esc(c.Ovality)+'"</td>' +
+        '<td class="num">'+esc(c.OD)+'"</td><td class="num">'+esc(c.AvgThickness)+'"</td>' +
+        (withId ? '<td class="num">'+id+'</td>' : '') + '<td class="num">'+esc(c.Ovality)+'"</td>' +
         '<td class="l">'+rpVoidCell(c, 'thickness')+'</td></tr>';
     }).join('') + '</tbody></table>';
 }
@@ -5223,8 +5292,11 @@ function liveThicknessCalc(sec){
   if (countClock) countClock.textContent = countTxt;
 
   var avgClock = E('tcAvgClock');
+  // Absent on Coverline, which has no computed-ID tile.
+  var idEl = E('tcId');
   if (!entered.length){
-    E('tcAvg').textContent='—'; E('tcId').textContent='—'; E('tcOv').textContent='—';
+    E('tcAvg').textContent='—'; E('tcOv').textContent='—';
+    if (idEl) idEl.textContent='—';
     if (avgClock) avgClock.textContent = '—';
     return;
   }
@@ -5238,8 +5310,8 @@ function liveThicknessCalc(sec){
   // Showing a live ID here that the saved record then doesn't have would look like a bug.
   var layerEl = E('tcLayer');
   var wholeWall = !layerEl || layerEl.value === 'Full wall';
-  E('tcId').textContent = (od !== null && wholeWall) ? round4(od - 2*avg) + '"'
-                        : (!wholeWall ? 'n/a for one layer' : '—');
+  if (idEl) idEl.textContent = (od !== null && wholeWall) ? round4(od - 2*avg) + '"'
+                             : (!wholeWall ? 'n/a for one layer' : '—');
   E('tcOv').textContent = round4(hi - lo) + '"';
   if (avgClock) avgClock.textContent = avg;
 
@@ -5281,6 +5353,7 @@ function bindOperator(){
 
   if (sec === 'Setup') return;
   if (sec === 'Problems') { bindProblemReportTab(); return; }
+  if (sec === 'Burst') { burstEnsureLoaded(); bindBurstCommon(); return; }
 
   var startBtn = E('startSectionBtn');
   if (startBtn) startBtn.addEventListener('click', function(){
@@ -7493,7 +7566,7 @@ function rpThicknessPointsHtml(sec, checks){
       }).join('') + '</tr>';
   }
 
-  var foot = ['AvgThickness','ComputedID','Ovality'].map(function(f){
+  var foot = ['AvgThickness'].concat(computesId(sec) ? ['ComputedID'] : [], ['Ovality']).map(function(f){
     var label = f==='AvgThickness' ? 'Avg wall' : f==='ComputedID' ? 'Computed ID' : 'Ovality';
     return '<tr><td class="l"><b>'+label+'</b></td>' + shown.map(function(c){
       return '<td class="num"><b>'+(c[f]===''||c[f]===undefined?'—':esc(c[f]))+'</b></td>';
@@ -8024,7 +8097,7 @@ function rpSectionDetailHtml(data, sec){
            plural(nAll, 'reading') + ' logged', true) +
     (sec !== 'Braidline'
       ? rpFold(k+'Thk', 'Wall thickness ('+pointCount(sec)+'-point)',
-          (checks.length ? checksTableHtml(checks) + rpThicknessPointsHtml(sec, checks)
+          (checks.length ? checksTableHtml(checks, sec) + rpThicknessPointsHtml(sec, checks)
                          : '<p class="muted">No thickness checks recorded.</p>'),
           checks.length ? plural(checks.length, 'check') : 'none', true)
       : '') +
@@ -8460,6 +8533,971 @@ function stopScan(){
 E('scanCancel').addEventListener('click', stopScan);
 
 /* ============================= BIND DISPATCH ============================= */
+/* ===================== BURST TEST (digital QF-057) =====================
+ *
+ * A burst test qualifies a BRAID MATERIAL LOT, not a reel. One test can cover a lot that
+ * several work orders were built from, and Quality can run one with no reel in hand at
+ * all — so the record is keyed on the lot, and the reel, work order and design are
+ * optional provenance for the sample that was destroyed.
+ *
+ * That is why the same form appears in two places: as a tab on a reel (pre-filled from
+ * the tag in your hand) and as a standalone screen where you type the lot. Both render
+ * burstFormHtml; neither owns the data.
+ *
+ * The pass/fail an auditor cares about is computed in the database, not here — see
+ * _burst_verdict in supabase/21_burst_tests.sql. burstComputeVerdict below is a live
+ * PREVIEW of the same rules so the operator sees the consequence of a number as they type
+ * it, and it says so on screen until the record is saved. The two must stay in step:
+ * change one, change the other.
+ */
+var BURST = {
+  tests: [],          // loaded records for the current context
+  designs: null,      // limit picker source, loaded once per session
+  editing: null,      // id being edited, or 'new', or null for the list
+  draft: {},          // unsaved field values
+  parsed: null,       // last logger file analysis
+  series: null,       // pressure trace of the record last printed
+  seriesFor: null,
+  lotQuery: '',
+  loadedFor: null     // the filter the loaded list belongs to
+};
+
+// Opening a different reel must not leave the previous reel's tests on screen, and an
+// unsaved draft must not follow you to another reel either.
+function burstReset(){
+  BURST.tests = []; BURST.editing = null; BURST.draft = {};
+  BURST.parsed = null; BURST.series = null; BURST.seriesFor = null;
+  BURST.loadedFor = null;
+}
+
+/* Burst tests are not part of the reel payload — they belong to a lot, not a reel — so
+ * the tab fetches them the first time it is opened and after any write, rather than
+ * riding along with every getPipe. */
+function burstEnsureLoaded(){
+  var want = JSON.stringify(burstFilter());
+  if (BURST.loadedFor === want) return;
+  BURST.loadedFor = want;
+  burstLoad(burstFilter())
+    .then(function(){ render(); })
+    .catch(function(err){ BURST.loadedFor = null; toast(err.message, true); });
+}
+
+/* ---------------------------------------------------------------- loading */
+function burstLoad(filter){
+  return apiGet('listBurstTests', filter || {}).then(function(d){
+    BURST.tests = (d && d.tests) || [];
+    return BURST.tests;
+  });
+}
+
+// The design list changes rarely and costs a round trip, so it is fetched once and kept.
+// A failure here is not fatal: the form falls back to typed limits, which is the path
+// every job without a saved design uses anyway.
+function burstEnsureDesigns(){
+  if (BURST.designs) return Promise.resolve(BURST.designs);
+  return apiGet('listBurstDesigns', {}).then(function(d){
+    BURST.designs = (d && d.designs) || [];
+    return BURST.designs;
+  }).catch(function(){ BURST.designs = []; return BURST.designs; });
+}
+
+/* ---------------------------------------------------------------- verdict preview */
+function burstElongPct(zero, atMaop){
+  if (zero === '' || atMaop === '' || zero === null || atMaop === null ||
+      zero === undefined || atMaop === undefined) return null;
+  var z = Number(zero), a = Number(atMaop);
+  if (!isFinite(z) || !isFinite(a) || z === 0) return null;
+  return (a - z) / z * 100;
+}
+
+function burstNumOrNull(v){
+  if (v === '' || v === null || v === undefined) return null;
+  var n = Number(v);
+  return isFinite(n) ? n : null;
+}
+
+function burstComputeVerdict(d){
+  var minB = burstNumOrNull(d.minBurstPsi);
+  var maxB = burstNumOrNull(d.maxBurstPsi);
+  if (minB === null || maxB === null){
+    return {verdict: '', reason: 'No verdict yet: ' +
+      (minB === null ? 'no minimum burst set' : 'no burst pressure recorded')};
+  }
+  var diaPct  = burstElongPct(d.refDia0, d.refDiaMaop);
+  var longPct = burstElongPct(d.refLen0, d.refLenMaop);
+  var limOd   = burstNumOrNull(d.maxElongOdPct);
+  var limLong = burstNumOrNull(d.maxElongLongPct);
+  var fails = [], checks = [];
+
+  if (maxB < minB) fails.push('burst ' + maxB.toFixed(1) + ' psi is below the ' + minB.toFixed(1) + ' psi minimum');
+  else             checks.push('burst ' + maxB.toFixed(1) + ' psi meets the ' + minB.toFixed(1) + ' psi minimum');
+
+  if (diaPct === null) checks.push('OD elongation not measured');
+  else if (limOd !== null && diaPct > limOd)
+    fails.push('OD elongation ' + diaPct.toFixed(2) + '% exceeds ' + limOd.toFixed(2) + '%');
+  else checks.push('OD elongation ' + diaPct.toFixed(2) + '%');
+
+  if (longPct === null) checks.push('longitudinal elongation not measured');
+  else if (limLong !== null && longPct > limLong)
+    fails.push('longitudinal elongation ' + longPct.toFixed(2) + '% exceeds ' + limLong.toFixed(2) + '%');
+  else checks.push('longitudinal elongation ' + longPct.toFixed(2) + '%');
+
+  return fails.length ? {verdict: 'Fail', reason: fails.join('; ')}
+                      : {verdict: 'Pass', reason: checks.join('; ')};
+}
+
+/* ---------------------------------------------------------------- logger file import
+ *
+ * The PR1000 exports either a CSV or an .xlsx, both with the same shape: four device
+ * identity rows, a blank, a channel label, then a Date / Time / Pressure table. Reading
+ * the file beats typing one number off a printed chart, and it keeps the raw trace with
+ * the record — the thing paper could never do.
+ *
+ * .xlsx is a ZIP, and the browser can inflate one without a library: DecompressionStream
+ * does the deflate. Where that is missing (older Safari) the form says so and asks for
+ * the CSV instead of failing with something cryptic.
+ */
+function burstReadFile(file){
+  var name = (file.name || '').toLowerCase();
+  if (/\.(xlsx|xlsm)$/.test(name)) return file.arrayBuffer().then(burstParseXlsx);
+  return file.text().then(burstParseCsv);
+}
+
+function burstUnzip(buf){
+  var dv = new DataView(buf), bytes = new Uint8Array(buf);
+  // The end-of-central-directory record is not at a fixed offset — the archive comment
+  // sits after it — so it is found by scanning back from the end.
+  var eocd = -1;
+  for (var i = bytes.length - 22; i >= 0 && i > bytes.length - 65558; i--){
+    if (dv.getUint32(i, true) === 0x06054b50){ eocd = i; break; }
+  }
+  if (eocd < 0) return Promise.reject(new Error('That does not look like an .xlsx file.'));
+
+  var count = dv.getUint16(eocd + 10, true);
+  var jobs = [], p = dv.getUint32(eocd + 16, true);
+
+  for (var e = 0; e < count; e++){
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    var method  = dv.getUint16(p + 10, true);
+    var compSz  = dv.getUint32(p + 20, true);
+    var nameLen = dv.getUint16(p + 28, true);
+    var extraLn = dv.getUint16(p + 30, true);
+    var cmtLen  = dv.getUint16(p + 32, true);
+    var locOff  = dv.getUint32(p + 42, true);
+    var entry   = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLn + cmtLen;
+
+    // Only the two parts that carry the data are inflated; a workbook holds a dozen more.
+    if (entry !== 'xl/worksheets/sheet1.xml' && entry !== 'xl/sharedStrings.xml') continue;
+
+    var lnLen = dv.getUint16(locOff + 26, true);
+    var lxLen = dv.getUint16(locOff + 28, true);
+    var start = locOff + 30 + lnLen + lxLen;
+    var raw   = bytes.subarray(start, start + compSz);
+
+    jobs.push((function(entryName, rawBytes, how){
+      if (how === 0) return Promise.resolve([entryName, new TextDecoder().decode(rawBytes)]);
+      if (typeof DecompressionStream === 'undefined'){
+        return Promise.reject(new Error(
+          'This browser cannot open .xlsx files. Export the logger data as CSV and use that instead.'));
+      }
+      var stream = new Blob([rawBytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Response(stream).text().then(function(txt){ return [entryName, txt]; });
+    })(entry, raw, method));
+  }
+
+  return Promise.all(jobs).then(function(pairs){
+    var out = {};
+    pairs.forEach(function(pr){ out[pr[0]] = pr[1]; });
+    return out;
+  });
+}
+
+/* Excel stores a date as days since 1899-12-30. The logger's stamps are wall-clock
+ * readings, so they are rebuilt as local time: converting through UTC would slide every
+ * timestamp by the machine's offset and put a morning test in the afternoon. */
+function burstSerialToDate(serial){
+  var n = Number(serial);
+  if (!isFinite(n) || n < 20000 || n > 80000) return null;   // not a plausible date serial
+  var u = new Date(Math.round((n - 25569) * 86400000));
+  if (isNaN(u)) return null;
+  return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(),
+                  u.getUTCHours(), u.getUTCMinutes(), u.getUTCSeconds());
+}
+
+function burstParseXlsx(buf){
+  return burstUnzip(buf).then(function(parts){
+    var sheet = parts['xl/worksheets/sheet1.xml'];
+    if (!sheet) throw new Error('No data sheet found in that workbook.');
+    var dom = new DOMParser().parseFromString(sheet, 'application/xml');
+
+    var strings = [];
+    if (parts['xl/sharedStrings.xml']){
+      var sdom = new DOMParser().parseFromString(parts['xl/sharedStrings.xml'], 'application/xml');
+      strings = Array.prototype.map.call(sdom.getElementsByTagName('si'), function(si){
+        return Array.prototype.map.call(si.getElementsByTagName('t'), function(t){ return t.textContent; }).join('');
+      });
+    }
+    var cellVal = function(c){
+      var v = c.getElementsByTagName('v')[0];
+      if (!v) return '';
+      if (c.getAttribute('t') === 's') return strings[Number(v.textContent)] || '';
+      return v.textContent;
+    };
+
+    var device = '', serial = '', rows = [];
+    Array.prototype.forEach.call(dom.getElementsByTagName('row'), function(row){
+      var byCol = {};
+      Array.prototype.forEach.call(row.getElementsByTagName('c'), function(c){
+        byCol[String(c.getAttribute('r') || '').replace(/[0-9]/g, '')] = cellVal(c);
+      });
+      // The identity block puts the label in A and the value in B or C depending on the
+      // export; both are accepted rather than hard-coding a column.
+      var a = String(byCol.A || '');
+      if (/^device name/i.test(a))   device = byCol.B || byCol.C || '';
+      if (/^serial number/i.test(a)) serial = byCol.B || byCol.C || '';
+
+      // A data row is one whose first cell is a date serial and whose third is a number.
+      // Keying on shape rather than row number survives the header block changing height.
+      var when = burstSerialToDate(a);
+      var psi  = Number(byCol.C);
+      if (when && byCol.C !== '' && byCol.C !== undefined && isFinite(psi)) rows.push([when, psi]);
+    });
+    return burstAnalyse(rows, device, serial);
+  });
+}
+
+function burstParseCsv(text){
+  var lines = String(text).replace(/\r/g, '').split('\n');
+  var split = function(l){
+    // Good enough for a logger export: quoted fields, no embedded newlines.
+    var out = [], cur = '', q = false;
+    for (var i = 0; i < l.length; i++){
+      var ch = l[i];
+      if (ch === '"'){ q = !q; continue; }
+      if (ch === ',' && !q){ out.push(cur); cur = ''; continue; }
+      cur += ch;
+    }
+    out.push(cur);
+    return out.map(function(s){ return s.trim(); });
+  };
+
+  var device = '', serial = '', header = -1, cols = null;
+  for (var i = 0; i < lines.length; i++){
+    var f = split(lines[i]);
+    var first = f[0] || '';
+    if (/^device name/i.test(first))   device = f.slice(1).filter(Boolean)[0] || '';
+    if (/^serial number/i.test(first)) serial = f.slice(1).filter(Boolean)[0] || '';
+    var press = -1;
+    f.forEach(function(c, ix){ if (press < 0 && /pressure/i.test(c)) press = ix; });
+    if (press >= 0 && f.some(function(c){ return /date|time/i.test(c); })){
+      var dateIx = -1, timeIx = -1;
+      f.forEach(function(c, ix){
+        if (dateIx < 0 && /^date/i.test(c)) dateIx = ix;
+        if (timeIx < 0 && /^time/i.test(c)) timeIx = ix;
+      });
+      header = i; cols = {psi: press, date: dateIx, time: timeIx};
+      break;
+    }
+  }
+  if (header < 0) throw new Error('No "Pressure" column found in that file.');
+
+  var rows = [];
+  for (var r = header + 1; r < lines.length; r++){
+    if (!lines[r].trim()) continue;
+    var g = split(lines[r]);
+    var psi = Number(g[cols.psi]);
+    if (g[cols.psi] === '' || !isFinite(psi)) continue;
+    // Date and time may be one column or two, and some exports write the date only on the
+    // row where it changes — a blank stamp reuses the last one seen rather than dropping
+    // the reading, which would silently shorten the trace.
+    var dpart = cols.date >= 0 ? (g[cols.date] || '') : '';
+    var tpart = (cols.time >= 0 && cols.time !== cols.date) ? (g[cols.time] || '') : '';
+    var stamp = (dpart + ' ' + tpart).trim();
+    var when = stamp ? new Date(stamp) : null;
+    if (when && isNaN(when)) when = null;
+    if (!when && rows.length) when = rows[rows.length - 1][0];
+    if (!when) continue;
+    rows.push([when, psi]);
+  }
+  return burstAnalyse(rows, device, serial);
+}
+
+/* What the trace tells us that the paper form asked someone to read off a printed chart.
+ *
+ * "Cycles" matters more than it looks: both sample traces so far were pressurised, held,
+ * bled off and only then taken to failure. A single "max pressure" box flattens that into
+ * one number and loses the fact that the sample had seen a prior hold at all. */
+function burstAnalyse(rows, device, serial){
+  if (!rows.length) throw new Error('No pressure readings found in that file.');
+  rows.sort(function(a, b){ return a[0] - b[0]; });
+
+  var maxPsi = -Infinity, maxAt = null, maxIdx = -1;
+  rows.forEach(function(r, i){ if (r[1] > maxPsi){ maxPsi = r[1]; maxAt = r[0]; maxIdx = i; } });
+
+  var gaps = [];
+  for (var i = 1; i < rows.length; i++) gaps.push((rows[i][0] - rows[i-1][0]) / 1000);
+  gaps.sort(function(a, b){ return a - b; });
+  var interval = gaps.length ? gaps[Math.floor(gaps.length / 2)] : null;
+
+  // A cycle is counted once pressure has come back down near zero and then climbs past
+  // half of the peak again.
+  var high = maxPsi * 0.5, low = Math.max(maxPsi * 0.1, 50);
+  var cycles = 0, armed = true;
+  rows.forEach(function(r){
+    if (armed && r[1] >= high){ cycles++; armed = false; }
+    else if (!armed && r[1] <= low){ armed = true; }
+  });
+
+  // Time to failure: how fast the pressure collapsed from the peak. The paper form offers
+  // bands, so it is reported as the band it falls in and the operator can still override.
+  var fellAt = null;
+  for (var j = maxIdx + 1; j < rows.length; j++){
+    if (rows[j][1] < maxPsi * 0.2){ fellAt = rows[j][0]; break; }
+  }
+  var fellSec = fellAt ? (fellAt - maxAt) / 1000 : null;
+  var band = fellSec === null ? '' :
+             fellSec < 30 ? '< 30 Seconds' :
+             fellSec < 60 ? '30 - 60 Seconds' :
+             fellSec < 90 ? '60 - 90 Seconds' : 'Other, see below';
+
+  return {
+    device: device, serial: serial,
+    samples: rows.length,
+    intervalS: interval,
+    startedAt: rows[0][0],
+    burstAt: maxAt,
+    maxPsi: maxPsi,
+    cycles: cycles || 1,
+    fellSec: fellSec,
+    band: band,
+    series: rows.map(function(r){ return [r[0].toISOString(), r[1]]; })
+  };
+}
+
+/* ---------------------------------------------------------------- chart */
+function burstChartSvg(series, minBurst){
+  if (!series || series.length < 2) return '';
+  var W = 640, H = 200, padL = 48, padR = 12, padT = 10, padB = 18;
+  var lim = burstNumOrNull(minBurst);
+  var vals = series.map(function(p){ return p[1]; });
+  var hi = Math.max.apply(null, vals.concat(lim !== null ? [lim] : []));
+  if (!(hi > 0)) return '';
+  var t0 = new Date(series[0][0]).getTime();
+  var span = Math.max(new Date(series[series.length - 1][0]).getTime() - t0, 1);
+  var x = function(t){ return padL + (new Date(t).getTime() - t0) / span * (W - padL - padR); };
+  var y = function(v){ return padT + (1 - v / (hi * 1.05)) * (H - padT - padB); };
+
+  var pts = series.map(function(p){ return x(p[0]).toFixed(1) + ',' + y(p[1]).toFixed(1); }).join(' ');
+
+  // Round gridline step: 1, 2 or 5 times a power of ten, so the labels read cleanly
+  // whether the peak is 500 psi or 5,000.
+  var mag = Math.pow(10, Math.floor(Math.log(hi) / Math.LN10));
+  var mult = hi / mag > 5 ? 2 : hi / mag > 2 ? 1 : 0.5;
+  var step = mag * mult;
+  var grid = '';
+  for (var v = 0; v <= hi; v += step){
+    grid += '<line x1="'+padL+'" x2="'+(W-padR)+'" y1="'+y(v).toFixed(1)+'" y2="'+y(v).toFixed(1)+'" stroke="#e3e3e3"/>' +
+            '<text x="'+(padL-5)+'" y="'+(y(v)+3).toFixed(1)+'" text-anchor="end" font-size="9" fill="#777">'+Math.round(v)+'</text>';
+  }
+  var limLine = lim !== null
+    ? '<line x1="'+padL+'" x2="'+(W-padR)+'" y1="'+y(lim).toFixed(1)+'" y2="'+y(lim).toFixed(1)+
+      '" stroke="#c0392b" stroke-dasharray="4 3"/>' +
+      '<text x="'+(W-padR)+'" y="'+(y(lim)-4).toFixed(1)+'" text-anchor="end" font-size="9" fill="#c0392b">minimum '+
+      Math.round(lim)+' psi</text>'
+    : '';
+
+  return '<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;max-width:100%;margin-top:8px">' +
+    grid + limLine +
+    '<polyline fill="none" stroke="#1f6feb" stroke-width="1.4" points="'+pts+'"/>' +
+    '</svg>';
+}
+
+/* ---------------------------------------------------------------- form */
+function burstDraftFrom(t, pipe, wo){
+  if (t) return Object.assign({}, t);
+  // A new test opened on a reel inherits what the tag already knows. Every field stays
+  // editable: the sample may well be from another reel of the same lot.
+  return {
+    id: null,
+    braidLot: '', partNumber: (wo && wo.ProductCode) || '', dateCode: '',
+    testDate: new Date().toISOString().slice(0, 10),
+    customer: (wo && wo.Customer) || '', application: '', salesOrder: '', runMo: '',
+    reelNo: '', workOrderCode: (pipe && pipe.WorkOrderCode) || '', pipeCode: (pipe && pipe.PipeCode) || '',
+    designId: '', designName: '', limitSource: 'Typed', limitRule: '',
+    maopPsi: '', minBurstPsi: '', maxOpTemp: '', maxOpTempUnit: 'F',
+    maxElongOdPct: '', maxElongLongPct: '',
+    endCondition: 'Free', sampleLength: '', conditionTimeHr: '', conditionTempF: '',
+    refDia0: '', refDiaMaop: '', refLen0: '', refLenMaop: '',
+    maxBurstPsi: '', timeToFailure: '', failureMode: '', failureLocation: '',
+    comments: '', operator: getOperatorName()
+  };
+}
+
+function burstVal(v){ return (v === null || v === undefined) ? '' : String(v); }
+
+function burstFormHtml(d){
+  var vp = burstComputeVerdict(d);
+  var diaPct  = burstElongPct(d.refDia0, d.refDiaMaop);
+  var longPct = burstElongPct(d.refLen0, d.refLenMaop);
+  var designs = BURST.designs || [];
+  var byDesign = d.limitSource === 'Design';
+  var maop = burstNumOrNull(d.maopPsi), minB = burstNumOrNull(d.minBurstPsi);
+
+  var designOpts = '<option value="">&mdash; pick a saved design &mdash;</option>' + designs.map(function(g){
+    return '<option value="'+esc(g.id)+'"'+(String(g.id)===String(d.designId)?' selected':'')+'>' +
+      esc(g.name) + (g.client ? ' · '+esc(g.client) : '') +
+      (g.psi ? ' · '+esc(g.psi)+' psi' : '') + '</option>';
+  }).join('');
+
+  var opts = function(list, chosen){
+    return list.map(function(o){
+      return '<option value="'+esc(o)+'"'+(chosen===o?' selected':'')+'>'+(o||'&mdash;')+'</option>';
+    }).join('');
+  };
+
+  return '' +
+  '<section class="card">' +
+    '<h2>What was tested</h2>' +
+    '<p class="muted" style="margin-top:0">The braid lot is what this test qualifies. Reel and work order are optional &mdash; they record which sample was destroyed, not what the result applies to.</p>' +
+    '<div class="grid g4">' +
+      '<div class="fld"><label>Braid lot #</label><input id="btLot" value="'+esc(d.braidLot)+'" placeholder="e.g. TN301-7051"></div>' +
+      '<div class="fld"><label>Part number</label><input id="btPart" value="'+esc(d.partNumber)+'"></div>' +
+      '<div class="fld"><label>Date code</label><input id="btDateCode" value="'+esc(d.dateCode)+'"></div>' +
+      '<div class="fld"><label>Test date</label><input id="btTestDate" type="date" value="'+esc(burstVal(d.testDate))+'"></div>' +
+      '<div class="fld"><label>Customer</label><input id="btCustomer" value="'+esc(d.customer)+'"></div>' +
+      '<div class="fld"><label>Application</label><input id="btApplication" value="'+esc(d.application)+'" placeholder="e.g. Water Flowline"></div>' +
+      '<div class="fld"><label>Sales order #</label><input id="btSalesOrder" value="'+esc(d.salesOrder)+'"></div>' +
+      '<div class="fld"><label>Run # / MO #</label><input id="btRunMo" value="'+esc(d.runMo)+'"></div>' +
+      '<div class="fld"><label>Reel #</label><input id="btReelNo" value="'+esc(d.reelNo)+'"></div>' +
+      '<div class="fld"><label>Work order</label><input id="btWo" value="'+esc(burstVal(d.workOrderCode))+'"></div>' +
+      '<div class="fld"><label>Reel code</label><input id="btPipe" value="'+esc(burstVal(d.pipeCode))+'"></div>' +
+    '</div>' +
+  '</section>' +
+
+  '<section class="card">' +
+    '<h2>Limits</h2>' +
+    '<p class="muted" style="margin-top:0">Every pass/fail below is judged against these. Pulling them from a saved design is the safe path &mdash; typing them is for a job the Pricing Tool does not hold yet.</p>' +
+    '<div class="row">' +
+      '<div class="fld"><label>Where the limits come from</label><select id="btLimitSource">' +
+        '<option value="Typed"'+(byDesign?'':' selected')+'>Typed by hand</option>' +
+        '<option value="Design"'+(byDesign?' selected':'')+'>From a Pricing Tool design</option>' +
+      '</select></div>' +
+      (byDesign ? '<div class="fld" style="flex:1;min-width:240px"><label>Design</label><select id="btDesign">'+designOpts+'</select></div>' : '') +
+    '</div>' +
+    (byDesign && !designs.length ? '<p class="muted" style="margin:6px 0 0;font-size:11px">No saved designs came back from the Pricing Tool. Type the limits instead, or save the design there first.</p>' : '') +
+    '<div class="grid g4" style="margin-top:8px">' +
+      '<div class="fld"><label>MAOP (psi)</label><input id="btMaop" type="number" step="any" value="'+esc(burstVal(d.maopPsi))+'"></div>' +
+      '<div class="fld"><label>Min burst (psi)</label><input id="btMinBurst" type="number" step="any" value="'+esc(burstVal(d.minBurstPsi))+'"></div>' +
+      '<div class="fld"><label>Which rule set it</label><input id="btLimitRule" value="'+esc(d.limitRule)+'" placeholder="e.g. 1.5 x MAOP"></div>' +
+      '<div class="fld"><label>Max op temp</label><div class="row" style="gap:4px">' +
+        '<input id="btMaxTemp" type="number" step="any" value="'+esc(burstVal(d.maxOpTemp))+'" style="flex:1">' +
+        '<select id="btTempUnit" style="width:70px">' +
+          '<option value="F"'+(d.maxOpTempUnit==='F'?' selected':'')+'>&deg;F</option>' +
+          '<option value="C"'+(d.maxOpTempUnit==='C'?' selected':'')+'>&deg;C</option>' +
+        '</select></div></div>' +
+      '<div class="fld"><label>Max elongation OD (%)</label><input id="btElongOd" type="number" step="any" value="'+esc(burstVal(d.maxElongOdPct))+'"></div>' +
+      '<div class="fld"><label>Max elongation longitudinal (%)</label><input id="btElongLong" type="number" step="any" value="'+esc(burstVal(d.maxElongLongPct))+'"></div>' +
+    '</div>' +
+    (maop && minB && maop > 0
+      ? '<p class="muted" style="margin:8px 0 0;font-size:11px">That minimum is <b>' + (minB/maop).toFixed(3) +
+        ' &times; MAOP</b> &mdash; worth a glance, since 1.84&times; and 2.19&times; are the FAT floors and 1.5&times; is the API 15S rule.</p>'
+      : '') +
+  '</section>' +
+
+  '<section class="card">' +
+    '<h2>Conditions and elongation</h2>' +
+    '<div class="grid g4">' +
+      '<div class="fld"><label>End condition</label><select id="btEndCond">'+opts(['Free','Restrained'], d.endCondition)+'</select></div>' +
+      '<div class="fld"><label>Sample length</label><input id="btSampleLen" value="'+esc(d.sampleLength)+'" placeholder="&gt;36&quot;"></div>' +
+      '<div class="fld"><label>Condition time (hours)</label><input id="btCondTime" type="number" step="any" value="'+esc(burstVal(d.conditionTimeHr))+'"></div>' +
+      '<div class="fld"><label>Condition temp (&deg;F)</label><input id="btCondTemp" type="number" step="any" value="'+esc(burstVal(d.conditionTempF))+'"></div>' +
+      '<div class="fld"><label>Ref dia @ 0 psi (in)</label><input id="btDia0" type="number" step="any" value="'+esc(burstVal(d.refDia0))+'"></div>' +
+      '<div class="fld"><label>Ref dia @ MAOP (in)</label><input id="btDiaM" type="number" step="any" value="'+esc(burstVal(d.refDiaMaop))+'"></div>' +
+      '<div class="fld"><label>Ref length @ 0 psi (in)</label><input id="btLen0" type="number" step="any" value="'+esc(burstVal(d.refLen0))+'"></div>' +
+      '<div class="fld"><label>Ref length @ MAOP (in)</label><input id="btLenM" type="number" step="any" value="'+esc(burstVal(d.refLenMaop))+'"></div>' +
+    '</div>' +
+    '<div class="kpis" style="margin-top:10px">' +
+      '<div class="kpi"><b>Diameter elongation</b><span>'+(diaPct===null?'&mdash;':diaPct.toFixed(2)+'%')+'</span></div>' +
+      '<div class="kpi"><b>Longitudinal elongation</b><span>'+(longPct===null?'&mdash;':longPct.toFixed(2)+'%')+'</span></div>' +
+    '</div>' +
+    '<p class="muted" style="margin:6px 0 0;font-size:11px">Both are computed from the four references above &mdash; nobody works them out by hand, and nobody mistypes the result.</p>' +
+  '</section>' +
+
+  '<section class="card">' +
+    '<h2>Result</h2>' +
+    '<div class="fld"><label>Data logger export (.xlsx or .csv)</label>' +
+      '<input id="btLogger" type="file" accept=".xlsx,.xlsm,.csv,.txt"></div>' +
+    burstParsedHtml(d) +
+    '<div class="grid g4" style="margin-top:8px">' +
+      '<div class="fld"><label>Max burst pressure (psi)</label><input id="btMaxBurst" type="number" step="any" value="'+esc(burstVal(d.maxBurstPsi))+'"></div>' +
+      '<div class="fld"><label>Time to failure</label><select id="btTtf">' +
+        opts(['','< 30 Seconds','30 - 60 Seconds','60 - 90 Seconds','Other, see below'], d.timeToFailure) +
+      '</select></div>' +
+      '<div class="fld"><label>Failure mode</label><select id="btMode">' +
+        opts(['','Braid Breakage','Braid Slippage','Plastic Failure','Coupling Leak'], d.failureMode) +
+      '</select></div>' +
+      '<div class="fld"><label>Failure location</label><select id="btLoc">' +
+        opts(['','< 1 Dia from Coupling','Mid-Length','Other, see below'], d.failureLocation) +
+      '</select></div>' +
+      '<div class="fld"><label>Tested by</label><input id="btOperator" value="'+esc(d.operator)+'"></div>' +
+    '</div>' +
+    '<div class="fld" style="margin-top:8px"><label>Comments</label><textarea id="btComments" placeholder="Standard the test was run to, anything unusual…">'+esc(d.comments)+'</textarea></div>' +
+  '</section>' +
+
+  '<section class="card"'+(vp.verdict==='Fail'?' style="border-color:var(--crit)"':'')+'>' +
+    '<h2>Verdict</h2>' +
+    '<div class="row">' +
+      '<span class="pill" style="background:'+(vp.verdict==='Pass'?'var(--good)':vp.verdict==='Fail'?'var(--crit)':'#888')+'">' +
+        esc(vp.verdict || 'no verdict yet') + '</span>' +
+      '<span class="muted">'+esc(vp.reason)+'</span>' +
+    '</div>' +
+    '<p class="muted" style="margin:8px 0 0;font-size:11px">A live preview of what the numbers say. Saving records the database\'s own reading of them, and the Quality representative signs pass or fail separately &mdash; an override is allowed, and stays visible on the certificate.</p>' +
+  '</section>' +
+
+  '<div class="row" style="margin-top:4px">' +
+    '<button class="btn pri" id="btSaveBtn">'+(d.id ? 'Save changes' : 'Save burst test')+'</button>' +
+    '<button class="btn" id="btCancelBtn">Cancel</button>' +
+  '</div>';
+}
+
+function burstParsedHtml(d){
+  var p = BURST.parsed;
+  if (!p){
+    return d.loggerSamples
+      ? '<p class="muted" style="font-size:11px">Imported from <b>'+esc(d.loggerFilename||'a logger file')+'</b> &mdash; ' +
+        esc(d.loggerSamples)+' samples'+(d.loggerDevice?', '+esc(d.loggerDevice):'')+
+        (d.loggerSerial?' '+esc(d.loggerSerial):'')+'.</p>'
+      : '<p class="muted" style="font-size:11px">Optional. Dropping the export in fills the burst pressure and time to failure, and keeps the whole pressure trace with the record.</p>';
+  }
+  return '<div class="kpis" style="margin-top:8px">' +
+      '<div class="kpi"><b>Peak pressure</b><span>'+p.maxPsi.toFixed(1)+' psi</span></div>' +
+      '<div class="kpi"><b>Samples</b><span>'+p.samples+'</span></div>' +
+      '<div class="kpi"><b>Interval</b><span>'+(p.intervalS!==null?p.intervalS.toFixed(0)+' s':'&mdash;')+'</span></div>' +
+      '<div class="kpi"><b>Pressure cycles</b><span>'+p.cycles+'</span></div>' +
+    '</div>' +
+    '<p class="muted" style="margin:6px 0 0;font-size:11px">Peak at '+esc(fmtTime(p.burstAt.toISOString()))+
+      (p.fellSec!==null ? ', collapsed within '+p.fellSec.toFixed(0)+' s' : '') +
+      (p.cycles>1 ? ' · the sample was pressurised and bled '+(p.cycles-1)+' time'+(p.cycles>2?'s':'')+' before the run to failure' : '') +
+    '</p>' +
+    burstChartSvg(p.series, d.minBurstPsi);
+}
+
+/* ---------------------------------------------------------------- list + cards */
+function burstListHtml(ctxLabel){
+  var tests = BURST.tests;
+  return '<section class="card">' +
+      '<div class="row"><h2 style="margin:0">Burst tests</h2><span class="spacer"></span>' +
+      '<button class="btn pri sm" id="btNewBtn">+ New burst test</button></div>' +
+      (ctxLabel ? '<p class="muted" style="margin:6px 0 0">'+esc(ctxLabel)+'</p>' : '') +
+    '</section>' +
+    (tests.length ? tests.map(burstCardHtml).join('')
+      : '<section class="card"><p class="muted">No burst tests recorded here yet.</p></section>');
+}
+
+function burstCardHtml(t){
+  var signed = !!t.signedAt;
+  var shown  = signed ? t.verdict : t.computedVerdict;
+  var clash  = signed && t.computedVerdict && t.verdict !== t.computedVerdict;
+  return '<section class="card">' +
+    '<div class="row">' +
+      '<span class="pill" style="background:'+(shown==='Pass'?'var(--good)':shown==='Fail'?'var(--crit)':'#888')+'">' +
+        esc(shown || 'unsigned') + '</span>' +
+      '<b>'+esc(t.braidLot)+'</b>' +
+      (t.partNumber ? '<span class="muted">'+esc(t.partNumber)+'</span>' : '') +
+      '<span class="spacer"></span>' +
+      '<span class="muted">'+esc(t.testDate || fmtTime(t.createdAt))+'</span>' +
+    '</div>' +
+    '<div class="muted" style="margin-top:6px;font-size:11px">' +
+      (t.maxBurstPsi!==null ? 'burst <b>'+esc(t.maxBurstPsi)+' psi</b>' : 'no burst pressure recorded') +
+      (t.minBurstPsi!==null ? ' against a '+esc(t.minBurstPsi)+' psi minimum' : '') +
+      (t.reelNo ? ' · reel '+esc(t.reelNo) : '') +
+      (t.failureMode ? ' · '+esc(t.failureMode) : '') +
+      (t.failureLocation ? ' '+esc(t.failureLocation) : '') +
+    '</div>' +
+    (t.computedReason ? '<div class="muted" style="margin-top:4px;font-size:11px">Computed: <b>'+
+      esc(t.computedVerdict||'no verdict')+'</b> &mdash; '+esc(t.computedReason)+'</div>' : '') +
+    (signed
+      ? '<div class="muted" style="margin-top:6px;font-size:11px">Signed <b>'+esc(t.verdict)+'</b> by '+esc(t.signedBy)+
+        ' ('+esc(t.signedRole)+') '+esc(fmtTime(t.signedAt))+
+        (t.verdictNotes ? ' &mdash; '+esc(t.verdictNotes) : '') + '</div>' +
+        (clash ? '<div style="margin-top:4px;font-size:11px;color:var(--crit)"><b>Signed against the computed verdict.</b> The reason above is part of the record.</div>' : '')
+      : '<div class="muted" style="margin-top:6px;font-size:11px">Not signed.</div>') +
+    '<div class="row" style="margin-top:8px">' +
+      (signed ? '' : '<button class="btn sm" data-btedit="'+esc(t.id)+'">Edit</button>') +
+      (!signed && canSignBurst() ? '<button class="btn pri sm" data-btsign="'+esc(t.id)+'">Sign off</button>' : '') +
+      '<button class="btn sm" data-btprint="'+esc(t.id)+'">Print / PDF</button>' +
+      (signed && isAdmin() ? '<button class="btn sm" data-btunsign="'+esc(t.id)+'">Withdraw signature</button>' : '') +
+      (!signed && isAdmin() ? '<button class="btn sm" data-btdelete="'+esc(t.id)+'">Delete</button>' : '') +
+    '</div>' +
+  '</section>';
+}
+
+/* ---------------------------------------------------------------- tab + standalone view */
+function burstTabHtml(pipe, wo){
+  if (BURST.editing) return burstFormHtml(BURST.draft);
+  return burstListHtml('Tests recorded against reel ' + ((pipe && pipe.PipeCode) || '') +
+    '. A lot tested without a reel in hand lives on the Burst tests screen.');
+}
+
+function viewBurst(){
+  return '<section class="card">' +
+      '<h2>Burst tests</h2>' +
+      '<p class="muted" style="margin-top:0">A burst test qualifies a braid material lot. Search by lot, or leave it blank for the most recent tests.</p>' +
+      '<div class="row">' +
+        '<div class="fld" style="flex:1;min-width:200px"><label>Braid lot #</label>' +
+          '<input id="btLotSearch" value="'+esc(BURST.lotQuery)+'" placeholder="e.g. TN301-7051"></div>' +
+        '<button class="btn" id="btSearchBtn" style="align-self:flex-end">Find</button>' +
+      '</div>' +
+    '</section>' +
+    (BURST.editing ? burstFormHtml(BURST.draft) : burstListHtml(''));
+}
+
+/* ---------------------------------------------------------------- binding */
+function burstCollect(){
+  var d = Object.assign({}, BURST.draft);
+  var g = function(id){ var el = E(id); return el ? el.value : ''; };
+  d.braidLot = g('btLot').trim();
+  d.partNumber = g('btPart'); d.dateCode = g('btDateCode'); d.testDate = g('btTestDate');
+  d.customer = g('btCustomer'); d.application = g('btApplication');
+  d.salesOrder = g('btSalesOrder'); d.runMo = g('btRunMo'); d.reelNo = g('btReelNo');
+  d.workOrderCode = g('btWo'); d.pipeCode = g('btPipe');
+  d.limitSource = g('btLimitSource');
+  if (E('btDesign')) d.designId = g('btDesign');
+  d.maopPsi = g('btMaop'); d.minBurstPsi = g('btMinBurst'); d.limitRule = g('btLimitRule');
+  d.maxOpTemp = g('btMaxTemp'); d.maxOpTempUnit = g('btTempUnit');
+  d.maxElongOdPct = g('btElongOd'); d.maxElongLongPct = g('btElongLong');
+  d.endCondition = g('btEndCond'); d.sampleLength = g('btSampleLen');
+  d.conditionTimeHr = g('btCondTime'); d.conditionTempF = g('btCondTemp');
+  d.refDia0 = g('btDia0'); d.refDiaMaop = g('btDiaM');
+  d.refLen0 = g('btLen0'); d.refLenMaop = g('btLenM');
+  d.maxBurstPsi = g('btMaxBurst'); d.timeToFailure = g('btTtf');
+  d.failureMode = g('btMode'); d.failureLocation = g('btLoc');
+  d.operator = g('btOperator'); d.comments = g('btComments');
+  return d;
+}
+
+// Redraw from the fields currently on screen, so a change that feeds a computed value
+// (elongation, the verdict preview, the x-MAOP ratio) shows its effect at once without
+// losing anything already typed.
+function burstRefreshForm(){
+  BURST.draft = burstCollect();
+  render();
+}
+
+function bindBurstCommon(){
+  var newBtn = E('btNewBtn');
+  if (newBtn) newBtn.addEventListener('click', function(){
+    burstEnsureDesigns().then(function(){
+      BURST.draft = burstDraftFrom(null, STATE.pipe, STATE.workOrder);
+      BURST.parsed = null;
+      BURST.editing = 'new';
+      render();
+    });
+  });
+
+  qsa('[data-btedit]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var t = BURST.tests.filter(function(x){ return String(x.id) === b.dataset.btedit; })[0];
+      if (!t) return;
+      burstEnsureDesigns().then(function(){
+        BURST.draft = burstDraftFrom(t);
+        BURST.parsed = null;
+        BURST.editing = t.id;
+        render();
+      });
+    });
+  });
+
+  qsa('[data-btsign]').forEach(function(b){
+    b.addEventListener('click', function(){ burstSignFlow(b.dataset.btsign, b); });
+  });
+
+  qsa('[data-btunsign]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var reason = prompt('Why is the signature being withdrawn?\n\nThis stays in the record.', '');
+      if (reason === null || !reason.trim()) return;
+      b.disabled = true;
+      apiPost('unsignBurstTest', {id: b.dataset.btunsign, reason: reason.trim()})
+        .then(function(){ toast('Signature withdrawn'); return burstReload(); })
+        .catch(function(err){ toast(err.message, true); b.disabled = false; });
+    });
+  });
+
+  qsa('[data-btdelete]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var t = BURST.tests.filter(function(x){ return String(x.id) === b.dataset.btdelete; })[0];
+      if (!confirm('Delete the burst test for lot ' + ((t && t.braidLot) || '') + '?\n\nThis cannot be undone.')) return;
+      b.disabled = true;
+      apiPost('deleteBurstTest', {id: b.dataset.btdelete})
+        .then(function(){ toast('Deleted'); return burstReload(); })
+        .catch(function(err){ toast(err.message, true); b.disabled = false; });
+    });
+  });
+
+  qsa('[data-btprint]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var t = BURST.tests.filter(function(x){ return String(x.id) === b.dataset.btprint; })[0];
+      if (t) burstPrint(t, b);
+    });
+  });
+
+  if (BURST.editing) bindBurstForm();
+}
+
+/* Signing is the one step that cannot be undone by the person doing it, so it states the
+ * computed verdict first and asks for the reason before the write, not after. */
+function burstSignFlow(id, btn){
+  var t = BURST.tests.filter(function(x){ return String(x.id) === String(id); })[0];
+  if (!t) return;
+
+  var choice = prompt('Sign off the burst test for lot ' + t.braidLot + '.\n\n' +
+    'The numbers compute to: ' + (t.computedVerdict || '(no verdict)') + '\n' +
+    (t.computedReason || '') + '\n\nType Pass or Fail:', t.computedVerdict || '');
+  if (choice === null) return;
+  choice = choice.trim();
+  choice = choice.charAt(0).toUpperCase() + choice.slice(1).toLowerCase();
+  if (choice !== 'Pass' && choice !== 'Fail'){ toast('Type Pass or Fail', true); return; }
+
+  var notes;
+  if (t.computedVerdict && choice !== t.computedVerdict){
+    notes = prompt('You are signing ' + choice + ' where the numbers compute to ' +
+      t.computedVerdict + '.\n\nSay why — this becomes part of the certificate:', '');
+    if (notes === null) return;
+    if (!notes.trim()){ toast('An override needs a reason', true); return; }
+  } else {
+    notes = prompt('Any note for the certificate? (optional)', '');
+    if (notes === null) return;
+  }
+
+  btn.disabled = true;
+  apiPost('signBurstTest', {id: id, verdict: choice, notes: (notes || '').trim()})
+    .then(function(){ toast('Signed ' + choice); return burstReload(); })
+    .catch(function(err){ toast(err.message, true); btn.disabled = false; });
+}
+
+function bindBurstForm(){
+  // Only the fields that feed a computed value redraw on change; typing in a plain text
+  // box must not rebuild the form under the operator's hands.
+  ['btDia0','btDiaM','btLen0','btLenM','btMaxBurst','btMinBurst','btMaop',
+   'btElongOd','btElongLong','btLimitSource'].forEach(function(id){
+    var el = E(id);
+    if (el) el.addEventListener('change', burstRefreshForm);
+  });
+
+  var designSel = E('btDesign');
+  if (designSel) designSel.addEventListener('change', function(){
+    var g = (BURST.designs || []).filter(function(x){ return String(x.id) === designSel.value; })[0];
+    var d = burstCollect();
+    if (g){
+      d.designId = g.id; d.designName = g.name;
+      d.maopPsi = g.psi === null || g.psi === undefined ? '' : String(g.psi);
+      d.minBurstPsi = g.minBurst === null || g.minBurst === undefined ? '' : String(g.minBurst);
+      if (g.degF !== null && g.degF !== undefined){ d.maxOpTemp = String(g.degF); d.maxOpTempUnit = 'F'; }
+      /* Record which rule produced the number, not just the figure: the ratio is what
+       * tells a reader whether this is a FAT floor or a customer's own 1.5x rule.
+       *
+       * The factor is named from the RATIO, never from the braid in the design. Those two
+       * can disagree — the Aramco 6in design carries a Technora xbraid with a 2.19 ratio,
+       * which is the Twaron factor — because the engine keys the FAT minimum off the braid
+       * actually selected, not the one the temperature implies. Labelling from the braid
+       * would print "2.19 x MAOP (Technora FAT floor)", which is a contradiction on the
+       * face of a certificate. The braid is appended as the fact it is. */
+      var ratio = (g.psi && g.minBurst) ? (Number(g.minBurst) / Number(g.psi)) : null;
+      var named = ratio === null ? '' :
+                  Math.abs(ratio - 2.19) < 0.01 ? ' (Twaron FAT floor)' :
+                  Math.abs(ratio - 1.84) < 0.01 ? ' (Technora FAT floor)' :
+                  Math.abs(ratio - 1.50) < 0.01 ? ' (API 15S 1.5x)' : '';
+      d.limitRule = ratio
+        ? ratio.toFixed(2) + ' x MAOP' + named + ' — design "' + g.name + '"' +
+          (g.xbraid ? ', xbraid ' + g.xbraid : '')
+        : 'design "' + g.name + '"';
+    } else {
+      d.designId = ''; d.designName = '';
+    }
+    BURST.draft = d;
+    render();
+  });
+
+  var file = E('btLogger');
+  if (file) file.addEventListener('change', function(){
+    var f = (file.files || [])[0];
+    if (!f) return;
+    var d = burstCollect();
+    burstReadFile(f).then(function(p){
+      BURST.parsed = p;
+      d.maxBurstPsi = p.maxPsi.toFixed(1);
+      if (!d.timeToFailure && p.band) d.timeToFailure = p.band;
+      d.loggerFilename = f.name;
+      d.loggerDevice = p.device; d.loggerSerial = p.serial;
+      d.loggerSamples = p.samples;
+      d.loggerIntervalS = p.intervalS === null ? '' : String(p.intervalS);
+      d.loggerStartedAt = p.startedAt.toISOString();
+      d.loggerBurstAt = p.burstAt.toISOString();
+      d.loggerCycles = p.cycles;
+      d.loggerSeries = p.series;
+      if (!d.testDate) d.testDate = p.startedAt.toISOString().slice(0, 10);
+      BURST.draft = d;
+      toast('Read ' + p.samples + ' samples — peak ' + p.maxPsi.toFixed(1) + ' psi');
+      render();
+    }).catch(function(err){
+      toast(err.message || 'Could not read that file', true);
+    });
+  });
+
+  var cancel = E('btCancelBtn');
+  if (cancel) cancel.addEventListener('click', function(){
+    BURST.editing = null; BURST.parsed = null; BURST.draft = {};
+    render();
+  });
+
+  var save = E('btSaveBtn');
+  if (save) save.addEventListener('click', function(){
+    var d = burstCollect();
+    if (!d.braidLot){ toast('Braid lot # is required', true); return; }
+    if (d.operator) setOperatorName(d.operator);
+    save.disabled = true;
+    apiPost('saveBurstTest', {id: BURST.editing === 'new' ? null : BURST.editing, data: d})
+      .then(function(res){
+        var t = res && res.test;
+        toast(t && t.computedVerdict ? 'Saved — the numbers compute to ' + t.computedVerdict : 'Saved');
+        BURST.editing = null; BURST.parsed = null; BURST.draft = {};
+        return burstReload();
+      })
+      .catch(function(err){ toast(err.message, true); save.disabled = false; });
+  });
+}
+
+function burstFilter(){
+  if (STATE.view === 'operator') return {pipeCode: STATE.pipeCode};
+  return BURST.lotQuery ? {braidLot: BURST.lotQuery} : {};
+}
+
+function burstReload(){
+  BURST.loadedFor = JSON.stringify(burstFilter());
+  return burstLoad(burstFilter()).then(function(){ render(); });
+}
+
+function bindBurstView(){
+  var search = E('btSearchBtn');
+  if (search) search.addEventListener('click', function(){
+    BURST.lotQuery = E('btLotSearch').value.trim();
+    BURST.editing = null;
+    burstReload();
+  });
+  var box = E('btLotSearch');
+  if (box && search) box.addEventListener('keydown', function(ev){ if (ev.key === 'Enter') search.click(); });
+  bindBurstCommon();
+}
+
+/* ---------------------------------------------------------------- print
+ * Printed from a hidden block rather than the live form, so what reaches paper is the
+ * saved record and not whatever is half-typed on screen. The trace is fetched on demand:
+ * it is the biggest thing in the record and only the certificate wants it. */
+function burstPrint(t, btn){
+  if (!t.hasSeries || BURST.seriesFor === t.id) return burstPrintNow(t);
+  if (btn) btn.disabled = true;
+  return apiGet('getBurstSeries', {id: t.id}).then(function(d){
+    BURST.series = (d && d.series) || [];
+    BURST.seriesFor = t.id;
+  }).catch(function(){
+    BURST.series = null; BURST.seriesFor = null;   // print without the chart rather than not at all
+  }).then(function(){
+    if (btn) btn.disabled = false;
+    burstPrintNow(t);
+  });
+}
+
+function burstPrintNow(t){
+  var row = function(label, value){
+    return '<tr><th style="text-align:left;padding:3px 10px 3px 0;font-weight:600;white-space:nowrap;vertical-align:top">' +
+      esc(label) + '</th><td style="padding:3px 0">' +
+      esc(value === null || value === undefined || value === '' ? '—' : value) + '</td></tr>';
+  };
+  var signed = !!t.signedAt;
+  var clash  = signed && t.computedVerdict && t.verdict !== t.computedVerdict;
+  var series = (BURST.seriesFor === t.id) ? BURST.series : null;
+
+  var html = '<div style="font:12px/1.45 system-ui,Segoe UI,Arial;color:#000;padding:18px;max-width:7.2in">' +
+    '<h1 style="font-size:17px;margin:0 0 2px">Burst Test Report</h1>' +
+    '<div style="font-size:10px;color:#555;margin-bottom:12px">Specialty RTP &middot; braid lot ' +
+      esc(t.braidLot) + ' &middot; printed ' + esc(new Date().toLocaleString()) + '</div>' +
+
+    '<table style="width:100%;border-collapse:collapse">' +
+      row('Braid lot #', t.braidLot) + row('Part number', t.partNumber) + row('Date code', t.dateCode) +
+      row('Test date', t.testDate) + row('Customer', t.customer) + row('Application', t.application) +
+      row('Sales order #', t.salesOrder) + row('Run / MO #', t.runMo) + row('Reel #', t.reelNo) +
+      row('Work order', t.workOrderCode) + row('Reel code', t.pipeCode) +
+    '</table>' +
+
+    '<h2 style="font-size:13px;margin:12px 0 4px">Limits</h2>' +
+    '<table style="width:100%;border-collapse:collapse">' +
+      row('MAOP', t.maopPsi !== null ? t.maopPsi + ' psi' : '') +
+      row('Minimum burst', t.minBurstPsi !== null ? t.minBurstPsi + ' psi' : '') +
+      row('Rule applied', t.limitRule) +
+      (t.designName ? row('From design', t.designName) : '') +
+      row('Max operating temp', t.maxOpTemp !== null ? t.maxOpTemp + ' °' + (t.maxOpTempUnit || 'F') : '') +
+      row('Max elongation, OD', t.maxElongOdPct !== null ? t.maxElongOdPct + ' %' : '') +
+      row('Max elongation, longitudinal', t.maxElongLongPct !== null ? t.maxElongLongPct + ' %' : '') +
+    '</table>' +
+
+    '<h2 style="font-size:13px;margin:12px 0 4px">Conditions</h2>' +
+    '<table style="width:100%;border-collapse:collapse">' +
+      row('End condition', t.endCondition) + row('Sample length', t.sampleLength) +
+      row('Condition time', t.conditionTimeHr !== null ? t.conditionTimeHr + ' hours' : '') +
+      row('Condition temperature', t.conditionTempF !== null ? t.conditionTempF + ' °F' : '') +
+      row('Reference diameter', (t.refDia0 !== null ? t.refDia0 + '" at 0 psi' : '') +
+        (t.refDiaMaop !== null ? ' → ' + t.refDiaMaop + '" at MAOP' : '')) +
+      row('Diameter elongation', t.diaElongPct !== null ? Number(t.diaElongPct).toFixed(2) + ' %' : '') +
+      row('Reference length', (t.refLen0 !== null ? t.refLen0 + '" at 0 psi' : '') +
+        (t.refLenMaop !== null ? ' → ' + t.refLenMaop + '" at MAOP' : '')) +
+      row('Longitudinal elongation', t.longElongPct !== null ? Number(t.longElongPct).toFixed(2) + ' %' : '') +
+    '</table>' +
+
+    '<h2 style="font-size:13px;margin:12px 0 4px">Result</h2>' +
+    '<table style="width:100%;border-collapse:collapse">' +
+      row('Max burst pressure', t.maxBurstPsi !== null ? t.maxBurstPsi + ' psi' : '') +
+      row('Time to failure', t.timeToFailure) +
+      row('Failure mode', t.failureMode) + row('Failure location', t.failureLocation) +
+      row('Tested by', t.operator) +
+      (t.loggerSamples ? row('Data logger',
+        [t.loggerDevice, t.loggerSerial].filter(Boolean).join(' ') + ' — ' + t.loggerSamples + ' samples' +
+        (t.loggerCycles > 1 ? ', ' + t.loggerCycles + ' pressure cycles' : '') +
+        (t.loggerFilename ? ' (' + t.loggerFilename + ')' : '')) : '') +
+    '</table>' +
+    (series && series.length ? burstChartSvg(series, t.minBurstPsi) : '') +
+
+    (t.comments ? '<h2 style="font-size:13px;margin:12px 0 4px">Comments</h2>' +
+      '<p style="margin:0;white-space:pre-wrap">' + esc(t.comments) + '</p>' : '') +
+
+    '<h2 style="font-size:13px;margin:12px 0 4px">Verdict</h2>' +
+    '<table style="width:100%;border-collapse:collapse">' +
+      row('Computed from the measurements',
+        (t.computedVerdict || 'no verdict') + (t.computedReason ? ' — ' + t.computedReason : '')) +
+      row('Signed verdict', signed ? t.verdict : 'not signed') +
+      (t.verdictNotes ? row('Reason given', t.verdictNotes) : '') +
+    '</table>' +
+    (clash ? '<p style="margin:8px 0 0;font-weight:700">Signed against the computed verdict; the reason above is part of this record.</p>' : '') +
+
+    '<div style="margin-top:26px;border-top:1px solid #000;padding-top:4px;width:60%">' +
+      '<div style="font-size:12px;min-height:15px">' + esc(signed ? t.signedBy : '') + '</div>' +
+      '<div style="font-size:9px;color:#555">Authorized Quality Representative' +
+        (signed ? ' &middot; ' + esc(new Date(t.signedAt).toLocaleString()) : '') + '</div>' +
+    '</div>' +
+  '</div>';
+
+  var host = E('printBurst');
+  host.innerHTML = html;
+  document.body.classList.add('printing-burst');
+  var done = function(){
+    document.body.classList.remove('printing-burst');
+    host.innerHTML = '';
+  };
+  window.addEventListener('afterprint', function h(){ window.removeEventListener('afterprint', h); done(); });
+  setTimeout(done, 1500);
+  window.print();
+}
+
 function bindView(){
   if (STATE.view === 'login') bindLogin();
   else if (STATE.view === 'admin') bindAdmin();
@@ -8475,6 +9513,7 @@ function bindView(){
   else if (STATE.view === 'woDashboard') bindWoDashboard();
   else if (STATE.view === 'pipeDetail') bindPipeDetail();
   else if (STATE.view === 'timers') bindTimers();
+  else if (STATE.view === 'burst') { burstEnsureLoaded(); bindBurstView(); }
   else if (STATE.view === 'tv') bindTV();
 }
 

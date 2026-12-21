@@ -86,3 +86,28 @@ everything. It should never leave the Supabase dashboard.
 - **Sessions are a primary-key lookup** rather than a scan of a sheet that grew with every
   tag scan — the thing that made requests get slower through a shift.
 - **Nothing is scheduled.** Backups stay manual, as you asked.
+
+## Burst tests and the Quality role (21_burst_tests.sql, Dec 2026)
+
+`burst_tests` is the digital QF-057. It is keyed on the **braid material lot**, not a
+reel: a burst test qualifies the lot, and work order, reel and design are optional
+provenance for the sample that was destroyed. The pressure trace from the PR1000 logger is
+stored verbatim in `logger_series`.
+
+Two verdicts live side by side on purpose. `computed_verdict` is the database's own
+reading of the measurements (`_burst_verdict`); `verdict` is what the Authorized Quality
+Representative signed. A rep may sign against the computation — API 15S lets them — but
+the server demands a reason when they do, and both verdicts print on the certificate. A
+signed record cannot be edited; an Admin withdraws the signature first, which is appended
+to the comments so the trail survives.
+
+Roles are now **Admin, Operator, Quality**. A new role is denied everywhere by default
+because every `_require` spells out the roles it accepts, so Quality was opened up one
+function at a time: `api_ping`, `api_pulse`, `api_change_password`, `api_get_pipe` (to
+reach a reel and pre-fill from its tag) and the burst functions. Every other write still
+refuses a Quality token. Only Admin and Quality may sign; an Operator can fill a test in
+but not sign it.
+
+`api_list_burst_designs` reads the Pricing Tool's `designs` table — the two apps share
+this project — and exposes only the few fields the shop floor needs. `summary->>'burst'`
+is the engine's FAT minimum burst, which is the number QF-057 calls "Min Burst".
