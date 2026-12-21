@@ -2127,7 +2127,11 @@ function renderAdmin(){
   var rows = accounts.map(function(a){
     return '<tr>' +
       '<td class="l">'+esc(a.username)+'</td>' +
-      '<td class="l">'+esc(a.name)+'</td>' +
+      /* The name is editable because it is not just a label: it prints over "Authorized
+       * Quality Representative" on a burst test certificate. It could be set when the
+       * login was created and never corrected, which meant a document going to a customer
+       * carried whatever was typed in a hurry months earlier. */
+      '<td class="l"><input data-acct-name="'+esc(a.accountId)+'" value="'+esc(a.name)+'" style="width:100%"></td>' +
       '<td><select data-acct-role="'+esc(a.accountId)+'">' +
         ['Admin','Operator','Quality'].map(function(r){
           return '<option'+(r===a.role?' selected':'')+'>'+r+'</option>';
@@ -2277,6 +2281,22 @@ function bindAdminControls(root){
     sel.addEventListener('change', function(){
       apiPost('updateAccount', {accountId: sel.dataset.acctRole, role: sel.value})
         .then(function(res){ STATE.accounts = res.accounts; toast('Role updated'); renderAdmin(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); renderAdmin(); });
+    });
+  });
+
+  /* Saves on blur rather than per keystroke, and only when the value actually moved —
+   * tabbing through the table must not write a row back unchanged. A blank name would
+   * leave a certificate signed by nobody, so it is refused here and the field put back. */
+  qsa('[data-acct-name]', root).forEach(function(inp){
+    var original = inp.value;
+    inp.addEventListener('change', function(){
+      var name = inp.value.trim();
+      if (name === original.trim()) return;
+      if (!name){ toast('A login needs a name', true); inp.value = original; return; }
+      inp.disabled = true;
+      apiPost('updateAccount', {accountId: inp.dataset.acctName, name: name})
+        .then(function(res){ STATE.accounts = res.accounts; toast('Name updated'); renderAdmin(); })
         .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); renderAdmin(); });
     });
   });
