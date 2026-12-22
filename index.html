@@ -800,6 +800,7 @@ function supaRoute(action, a){
     case 'phoneSetActive': return ['api_phone_set_active', {p_token: t, p_id: a.id, p_active: !!a.active}];
     case 'phoneDelete':    return ['api_phone_delete',     {p_token: t, p_id: a.id}];
     case 'phoneRules':     return ['api_phone_rules',      {p_token: t, p_require: !!a.require, p_enforce: !!a.enforce, p_networks: a.networks || ''}];
+    case 'photoTicket':    return ['api_photo_ticket',     {p_token: t, p_pipe_code: a.pipeCode}];
     case 'activity':       return ['api_activity',         {p_token: t, p_phone: a.phone || null, p_blocked: !!a.blocked, p_before: a.before || null}];
 
     case 'createWorkOrder': return ['api_create_work_order', {
@@ -1080,11 +1081,73 @@ function shrinkImage(file){
   });
 }
 
-// Public read URL for a stored object. Each path segment is encoded separately so a
-// reel code containing a space or a slash-unsafe character still resolves.
-function photoStorageUrl(path){
-  return SUPABASE_URL + '/storage/v1/object/public/' + PHOTO_BUCKET + '/' +
-    String(path).split('/').map(encodeURIComponent).join('/');
+/* ------------------------------- viewing photos -------------------------------
+ * The bucket is private. Photos open through signed links that last an hour, fetched per
+ * reel and kept only in memory. The page is drawn first and the thumbnails are filled in
+ * when the links arrive, so a slow or failed fetch never holds up entering readings. */
+var PHOTO_LINKS = {};          // storage path -> {url, until}
+var photoLinksBusy = null, photoLinksTimer = null;
+
+function photoLink(path){
+  var l = PHOTO_LINKS[path];
+  return l && l.until > Date.now() ? l.url : '';
+}
+
+function fetchPhotoLinks(pipeCode){
+  return apiGet('photoTicket', {pipeCode: pipeCode}).then(function(t){
+    return fetchWithTimeout(SUPABASE_URL + '/functions/v1/photo-links', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'apikey': SUPABASE_KEY},
+      body: JSON.stringify({ticket: t.ticket})
+    });
+  }).then(function(r){
+    if (!r.ok) throw new Error('Photos could not be loaded (' + r.status + ')');
+    return r.json();
+  }).then(function(j){
+    // Dropped five minutes early so a link never dies between being drawn and tapped.
+    var until = Date.now() + (j.seconds - 300) * 1000;
+    Object.keys(j.links).forEach(function(p){ PHOTO_LINKS[p] = {url: j.links[p], until: until}; });
+  });
+}
+
+function fillPhotos(){
+  if (photoLinksTimer){ clearTimeout(photoLinksTimer); photoLinksTimer = null; }
+  var links = qsa('a[data-photo]', E('app'));
+  if (!links.length || !isSupabaseBackend()) return;
+
+  function draw(){
+    qsa('a[data-photo]', E('app')).forEach(function(a){
+      var url = photoLink(a.dataset.photo), img = a.querySelector('img');
+      if (!url) return;
+      a.href = url;
+      if (img.getAttribute('src') !== url){ img.style.display = ''; img.src = url; }
+    });
+    // A screen left open past the hour gets fresh links without anyone touching it.
+    if (photoLinksTimer) clearTimeout(photoLinksTimer);
+    photoLinksTimer = setTimeout(fillPhotos, 56 * 60 * 1000);
+  }
+
+  if (links.every(function(a){ return photoLink(a.dataset.photo); })) return draw();
+  if (photoLinksBusy) return;   // whoever is fetching redraws whatever is on screen then
+  var pipe = STATE.pipeCode;
+  photoLinksBusy = fetchPhotoLinks(pipe).then(function(){
+    photoLinksBusy = null;
+    if (STATE.pipeCode !== pipe) return fillPhotos();   // moved to another reel meanwhile
+    draw();
+  }).catch(function(err){
+    photoLinksBusy = null;
+    if (err && err.sessionExpired) return;
+    qsa('a[data-photo]:not([href]) span', E('app')).forEach(function(s){ s.textContent = 'Could not load photo'; });
+  });
+}
+
+function photoAnchorHtml(p, caption){
+  var stored = p.StoragePath, url = stored ? photoLink(stored) : (p.DriveUrl || '');
+  var thumb = stored ? url
+            : p.DriveFileId ? 'https://drive.google.com/thumbnail?id='+encodeURIComponent(p.DriveFileId)+'&sz=w300' : p.DriveUrl;
+  return '<a class="photoitem"'+(stored ? ' data-photo="'+attr(stored)+'"' : '')+(url ? ' href="'+attr(url)+'"' : '')+' target="_blank" rel="noopener">' +
+    '<img class="thumb" loading="lazy"'+(thumb ? ' src="'+attr(thumb)+'"' : '')+' onerror="this.style.display=\'none\'">' +
+    '<span>'+esc(caption)+'</span></a>';
 }
 
 /* Ask for permission, upload, and hand back the stored path for api_add_photo. */
@@ -5392,7 +5455,7 @@ function problemReportTabHtml(){
 function problemReportCardHtml(p){
   var photos = STATE.photos.filter(function(ph){ return ph.ProblemReportId === p.RowId; });
   var photosHtml = photos.length ? '<div class="photolist" style="margin-top:6px">' + photos.map(function(ph){
-    return '<a class="photoitem" href="'+esc(photoHref(ph))+'" target="_blank" rel="noopener"><img class="thumb" loading="lazy" src="'+esc(photoThumbUrl(ph))+'" onerror="this.style.display=\'none\'"><span>photo</span></a>';
+    return photoAnchorHtml(ph, 'photo');
   }).join('') + '</div>' : '';
   var isOpen = p.Status === 'Open';
   return '<div class="problemcard'+(isOpen?' open':'')+'">' +
@@ -5464,24 +5527,6 @@ function notesListHtml(sec){
     '</tbody></table>' + (all.length>20 ? '<p class="muted" style="margin-top:4px">Showing the latest 20 of '+all.length+'.</p>' : '');
 }
 
-/* Two eras of photo live side by side and both have to keep opening.
- *
- * New ones are Storage objects: the public object URL is the image itself, so it works for
- * both the thumbnail and the link. Older ones came from Drive, whose file-view page
- * (getUrl()) doesn't serve raw image bytes — <img> needs the thumbnail endpoint built from
- * the stored file id, while the link wants the viewer page. Photos taken before the move
- * were left on Drive rather than migrated: moving them was the riskiest part of the switch
- * for the least benefit. */
-function photoHref(p){
-  if (!p) return '';
-  return p.StoragePath ? photoStorageUrl(p.StoragePath) : (p.DriveUrl || '');
-}
-function photoThumbUrl(p){
-  if (!p) return '';
-  if (p.StoragePath) return photoStorageUrl(p.StoragePath);
-  return p.DriveFileId ? ('https://drive.google.com/thumbnail?id='+encodeURIComponent(p.DriveFileId)+'&sz=w300') : p.DriveUrl;
-}
-
 /* Every thumbnail here is a request to Google Drive, and switching back to this tab
  * rebuilds them all. Twenty of those is a slow tab even though the markup itself renders
  * instantly. Six by default, the rest on request — `loading="lazy"` already spares the
@@ -5495,9 +5540,7 @@ function photosListHtml(sec){
   var showAll = STATE.photosExpanded === sec;
   var photos = showAll ? all.slice(0, 40) : all.slice(0, PHOTO_PREVIEW_N);
   return photos.map(function(p){
-    return '<a class="photoitem" href="'+esc(photoHref(p))+'" target="_blank" rel="noopener">' +
-      '<img class="thumb" loading="lazy" src="'+esc(photoThumbUrl(p))+'" onerror="this.style.display=\'none\'">' +
-      '<span>'+esc(p.Caption||fmtTime(p.Timestamp))+'</span></a>';
+    return photoAnchorHtml(p, p.Caption||fmtTime(p.Timestamp));
   }).join('') +
   (all.length > photos.length
     ? '<p class="muted" style="margin-top:4px;width:100%">Showing '+photos.length+' of '+all.length+'. ' +
@@ -5641,6 +5684,7 @@ function bindOperator(){
   // page ever bound them — so a controller looking at a pending void from the operator
   // view got two buttons that did nothing.
   bindVoidDecisions(E('app'));
+  fillPhotos();
   var showAllPhotos = E('showAllPhotosBtn');
   if (showAllPhotos) showAllPhotos.addEventListener('click', function(){ STATE.photosExpanded = STATE.section; render(); });
 
