@@ -5473,6 +5473,52 @@ function problemReportCardHtml(p){
   '</div>';
 }
 
+/* Photos go up before the report is saved. If one fails, the form is still filled in and
+ * nothing has been recorded, so the operator can try again without making a second report,
+ * or send it without the photos. A problem must never go unreported over a bad upload. */
+function submitProblem(report, files){
+  var btn = E('submitProblemBtn'), label = btn.textContent;
+  function reset(){ btn.textContent = label; btn.disabled = false; }
+
+  function uploadAll(){
+    return files.reduce(function(chain, file, i){
+      return chain.then(function(){
+        if (file.srtpPath) return;    // went up on an earlier try
+        btn.textContent = 'Uploading photo ' + (i + 1) + ' of ' + files.length + '…';
+        return uploadPhotoToSupabase(file, report.pipeCode).then(function(path){ file.srtpPath = path; });
+      });
+    }, Promise.resolve());
+  }
+
+  uploadAll().catch(function(err){
+    if (err.sessionExpired) throw err;
+    if (!confirm('Not every photo uploaded: ' + err.message +
+        '\n\nOK sends the report with only the photos that made it.\nCancel goes back so you can try again.')){
+      err.cancelled = true; throw err;
+    }
+  }).then(function(){
+    btn.textContent = 'Saving…';
+    return apiSave('addProblemReport', report);
+  }).then(function(saved){
+    // The report is safe from here on, so a failure below must not invite a resend.
+    var missed = files.filter(function(f){ return !f.srtpPath; }).length;
+    return files.filter(function(f){ return f.srtpPath; }).reduce(function(chain, f){
+      return chain.then(function(){
+        return apiSave('addPhoto', {pipeCode: report.pipeCode, section: report.section, caption: '',
+          operator: report.operator, storagePath: f.srtpPath, problemReportId: saved.RowId});
+      }).catch(function(err){ if (err.sessionExpired) throw err; missed++; });
+    }, Promise.resolve()).then(function(){
+      if (missed) toast('Problem reported, but ' + missed + ' of ' + files.length + ' photos were not saved. Add them in the Photos section.', true);
+      else toast(files.length ? 'Problem reported with ' + files.length + ' photo' + (files.length === 1 ? '' : 's') : 'Problem reported');
+      render();
+    });
+  }).catch(function(err){
+    if (err.sessionExpired) return;
+    reset();
+    if (!err.cancelled) toast(err.message, true);
+  });
+}
+
 function bindProblemReportTab(){
   E('submitProblemBtn').addEventListener('click', function(){
     var operator = E('probOperator').value.trim();
@@ -5485,6 +5531,12 @@ function bindProblemReportTab(){
     var ts = new Date(timeFieldValue('probTime')).toISOString();
     var files = Array.prototype.slice.call(E('probPhotos').files || []);
     E('submitProblemBtn').disabled = true;
+
+    if (isSupabaseBackend()){
+      submitProblem({pipeCode: STATE.pipeCode, section: section, footageMarker: footage, description: description,
+        operator: operator, timestamp: ts}, files);
+      return;
+    }
 
     var readFile = function(file){
       return new Promise(function(resolve){
