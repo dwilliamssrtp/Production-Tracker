@@ -793,6 +793,15 @@ function supaRoute(action, a){
     case 'qrLogin':  return ['api_qr_login', {p_key: a.key}];
     case 'logout':   return ['api_logout',   {p_token: a.token || t}];
 
+    case 'phoneEnroll':    return ['api_phone_enroll',     {p_code: a.code, p_user_agent: a.userAgent || ''}];
+    case 'phoneLogin':     return ['api_phone_login',      {p_key: a.key}];
+    case 'phonePanel':     return ['api_phone_panel',      {p_token: t}];
+    case 'phoneCode':      return ['api_phone_code',       {p_token: t, p_id: a.id || null, p_name: a.name || ''}];
+    case 'phoneSetActive': return ['api_phone_set_active', {p_token: t, p_id: a.id, p_active: !!a.active}];
+    case 'phoneDelete':    return ['api_phone_delete',     {p_token: t, p_id: a.id}];
+    case 'phoneRules':     return ['api_phone_rules',      {p_token: t, p_require: !!a.require, p_enforce: !!a.enforce, p_networks: a.networks || ''}];
+    case 'activity':       return ['api_activity',         {p_token: t, p_phone: a.phone || null, p_blocked: !!a.blocked, p_before: a.before || null}];
+
     case 'createWorkOrder': return ['api_create_work_order', {
       p_token: t, p_code: a.code, p_created_by: a.createdBy || '',
       p_customer: a.customer || '', p_product_code: a.productCode || '',
@@ -968,10 +977,18 @@ function supaCall(action, args){
         // Postgres raises with hint 'session_invalid' when the token is dead; everything
         // else is a message meant for the person reading it.
         var msg = (j && (j.message || j.error_description)) || 'Request failed';
-        if (j && (j.hint === 'session_invalid' || /not signed in/i.test(msg))){
+        var offNetwork = !!(j && j.hint === 'network_blocked');
+        if (j && (offNetwork || j.hint === 'session_invalid' || /not signed in/i.test(msg))){
+          var wasOperator = isOperator() || !!phoneSignInFlight;
           clearAuth();
-          STATE.loginError = 'Your session expired — sign in again.';
-          go('login');
+          // A registered phone signs itself back in. If it is off the plant network that
+          // sign-in is refused too, which is also what puts the attempt in the log.
+          if (phoneKey() && wasOperator){
+            phoneSignIn(STATE.view === 'operator' ? STATE.pipeCode : '');
+          } else {
+            STATE.loginError = offNetwork ? msg : 'Your session expired — sign in again.';
+            go('login');
+          }
           var ex = new Error('Session expired'); ex.sessionExpired = true; throw ex;
         }
         var err = new Error(msg); err.appError = true; throw err;
@@ -1703,7 +1720,8 @@ function toast(msg, isErr){
  * So the name is cleared at the boundaries where the person plausibly changes: scanning
  * a tag (that's someone picking up a reel) and signing out. Within a session it sticks.
  */
-function getOperatorName(){ return lsGet('srtp_operator_name') || ''; }
+// On a registered phone the name is the phone's, not something to retype or change.
+function getOperatorName(){ return (AUTH.account && AUTH.account.phoneName) || lsGet('srtp_operator_name') || ''; }
 function setOperatorName(v){ lsSet('srtp_operator_name', v || ''); }
 function clearOperatorName(){ lsDel('srtp_operator_name'); }
 
@@ -1943,11 +1961,17 @@ function render(){
 function viewLogin(){
   return '' +
   '<div class="loginwrap">' +
+    (phoneKey() ?
     '<section class="card">' +
-      '<h2>Sign in</h2>' +
+      '<h2>'+esc(phoneName())+'</h2>' +
+      (STATE.loginError ? '<p class="flag" style="margin:6px 0">'+esc(STATE.loginError)+'</p>' : '') +
+      '<button class="btn pri" id="phoneSignInBtn" style="font-size:14px;padding:12px 18px">'+(STATE.loginError ? 'Try again' : 'Sign in')+'</button>' +
+    '</section>' : '') +
+    '<section class="card">' +
+      '<h2>'+(phoneKey() ? 'Sign in with a password' : 'Sign in')+'</h2>' +
       '<div class="fld"><label>Username</label><input id="loginUser" autocomplete="username" autocapitalize="none"></div>' +
       '<div class="fld"><label>Password</label><input id="loginPass" type="password" autocomplete="current-password"></div>' +
-      (STATE.loginError ? '<p class="flag" style="margin:6px 0 0">'+esc(STATE.loginError)+'</p>' : '') +
+      (STATE.loginError && !phoneKey() ? '<p class="flag" style="margin:6px 0 0">'+esc(STATE.loginError)+'</p>' : '') +
       '<button class="btn pri" id="loginBtn">Sign in</button>' +
       '<p class="muted" style="font-size:10.5px;margin:14px 0 0">Operators: scan the QR tag on the reel and you&rsquo;re signed in automatically &mdash; no password needed.</p>' +
     '</section>' +
@@ -1993,7 +2017,11 @@ function bindLogin(){
     if (v){ lsSet('srtp_api_url', v); API_URL = v; } else { lsDel('srtp_api_url'); API_URL = DEFAULT_API_URL; }
     toast('API URL saved');
   });
-  E('loginUser').focus();
+  var phoneBtn = E('phoneSignInBtn');
+  if (phoneBtn) phoneBtn.addEventListener('click', function(){
+    phoneSignIn(new URLSearchParams(location.search).get('pipe') || '');
+  });
+  else E('loginUser').focus();
 }
 
 function logout(){
@@ -2020,8 +2048,11 @@ function tryQrLogin(key, pipeCode){
   // A scanned tag means someone is picking up a reel, and it may not be whoever used
   // this tablet last — start them with a blank name rather than the previous operator's.
   clearOperatorName();
+  // A registered phone signs in as its owner; the key on the tag is ignored.
+  if (phoneKey()) return phoneSignIn(pipeCode);
   return apiPost('qrLogin', {key: key})
     .then(function(res){
+      if (res.ok === false) throw new Error(res.error);
       setAuth(res.token, res.account);
       checkConnection();
       if (pipeCode) return openReelForOperator(pipeCode);
@@ -2062,6 +2093,244 @@ function openReelForOperator(pipeCode, section){
       var box = E('homeResult');
       if (box) box.innerHTML = '<p class="flag">Could not open reel "'+esc(pipeCode)+'": '+esc(err.message)+'</p>';
     });
+}
+
+/* ============================= REGISTERED PHONES =============================
+ * An operator's phone is registered once, from a setup QR made on the Admin page. After
+ * that the phone carries its own key, and scanning a reel tag signs in as that person
+ * instead of using the shared key printed on the tag.
+ *
+ * The name in the setup link is only there so the person can see whose code they are
+ * holding. The server decides the name from the one-time code, so editing the link
+ * changes nothing. Everything rides after the '#', which browsers never send to the host.
+ * See supabase/22_phones.sql for the rules themselves. */
+function phoneKey(){ return lsGet('srtp_phone_key') || ''; }
+function phoneName(){ return lsGet('srtp_phone_name') || ''; }
+function forgetPhone(){ lsDel('srtp_phone_key'); lsDel('srtp_phone_name'); }
+
+function setupUrlFor(code, name){
+  return location.origin + location.pathname +
+    '#enroll=' + encodeURIComponent(code) + '&name=' + encodeURIComponent(name);
+}
+
+function setupFromUrl(){
+  var p = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  return p.get('enroll') ? {code: p.get('enroll'), name: p.get('name') || ''} : null;
+}
+
+// Tapping a button, rather than registering on load, means a link preview or an
+// accidental open can't burn the one-time code.
+function showPhoneSetup(setup){
+  E('app').innerHTML =
+    '<div class="loginwrap"><section class="card">' +
+      '<h2>Register this phone</h2>' +
+      '<p style="font-size:16px;margin:4px 0 10px">For <b>'+esc(setup.name || 'an operator')+'</b></p>' +
+      '<p class="muted" style="margin-top:0">Not you? Stop here and tell the controller.</p>' +
+      '<p class="muted">This tracker records the reels you open, what you save, the time, and your network address. ' +
+        'It cannot see anything else on your phone.</p>' +
+      '<p class="flag" id="setupErr" style="display:none"></p>' +
+      '<button class="btn pri" id="setupBtn" style="font-size:14px;padding:12px 18px">Register this phone</button>' +
+    '</section></div>';
+  E('setupBtn').addEventListener('click', function(){
+    var btn = E('setupBtn'), box = E('setupErr');
+    btn.disabled = true; box.style.display = 'none';
+    apiPost('phoneEnroll', {code: setup.code, userAgent: navigator.userAgent}).then(function(res){
+      if (!res.ok) throw new Error(res.error);
+      lsSet('srtp_phone_key', res.phoneKey);
+      lsSet('srtp_phone_name', res.account.name);
+      history.replaceState(null, '', location.pathname);
+      setAuth(res.token, res.account);
+      // Private browsing accepts the write and then forgets it, or refuses it outright.
+      if (phoneKey() !== res.phoneKey) toast('This browser is not saving the registration. Turn off private browsing and ask for a new code.', true);
+      else toast('Phone registered for ' + res.account.name);
+      go('home');
+    }).catch(function(err){
+      btn.disabled = false;
+      box.textContent = err.message; box.style.display = '';
+    });
+  });
+}
+
+var phoneSignInFlight = null;
+function phoneSignIn(pipeCode){
+  // Several requests can fail together when a session ends; they share one sign-in.
+  if (phoneSignInFlight) return phoneSignInFlight;
+  E('app').innerHTML = '<p class="muted" style="text-align:center;margin-top:8vh">Signing in&hellip;</p>';
+  phoneSignInFlight = apiPost('phoneLogin', {key: phoneKey()}).then(function(res){
+    if (!res.ok){
+      if (res.code === 'phone_unknown') forgetPhone();
+      throw new Error(res.error);
+    }
+    lsSet('srtp_phone_name', res.account.name);
+    setAuth(res.token, res.account);
+    STATE.loginError = '';
+    phoneSignInFlight = null;
+    if (pipeCode) return openReelForOperator(pipeCode);
+    go('home');
+  }).catch(function(err){
+    phoneSignInFlight = null;
+    clearAuth();
+    STATE.loginError = err.message || 'Could not sign in.';
+    go('login');
+  });
+  return phoneSignInFlight;
+}
+
+/* ----------------------------- admin card ----------------------------- */
+function attr(s){ return esc(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+
+function phoneKind(ua){
+  return /iphone/i.test(ua||'') ? 'iPhone' : /ipad/i.test(ua||'') ? 'iPad' : /android/i.test(ua||'') ? 'Android' : (ua ? 'Other device' : '');
+}
+
+function loadPhones(){
+  return apiGet('phonePanel').then(function(d){ STATE.phones = d; renderPhones(); })
+    .catch(function(err){
+      if (err && err.sessionExpired) return;
+      var r = E('phonesRoot'); if (r) r.innerHTML = '<p class="flag">'+esc(err.message)+'</p>';
+    });
+}
+
+function renderPhones(){
+  var root = E('phonesRoot'), d = STATE.phones;
+  if (!root || !d) return;
+
+  var rows = d.phones.map(function(p){
+    var state = !p.active ? '<span class="flag">Off</span>'
+      : p.registeredAt ? '<span class="ok">Registered</span>'
+      : p.codePending ? '<span class="suspect">Waiting for scan</span>'
+      : '<span class="suspect">Code expired</span>';
+    return '<tr>' +
+      '<td class="l"><b>'+esc(p.name)+'</b></td>' +
+      '<td>'+state+'</td>' +
+      '<td class="l">'+esc(phoneKind(p.userAgent))+'</td>' +
+      '<td class="l">'+(p.lastSeen ? esc(fmtTime(p.lastSeen)) : '<span class="muted">never</span>')+'</td>' +
+      '<td>'+(p.blocked7d ? '<span class="flag">'+p.blocked7d+'</span>' : '0')+'</td>' +
+      '<td>' +
+        '<button class="btn sm" data-ph-act="'+attr(p.id)+'">Activity</button> ' +
+        (p.active ? '<button class="btn sm" data-ph-code="'+attr(p.id)+'">New code</button> ' : '') +
+        '<button class="btn sm" data-ph-on="'+attr(p.id)+'" data-to="'+(p.active?'0':'1')+'">'+(p.active?'Turn off':'Turn on')+'</button> ' +
+        '<button class="btn sm danger" data-ph-del="'+attr(p.id)+'">Delete</button>' +
+      '</td></tr>';
+  }).join('');
+
+  root.innerHTML =
+    '<p class="muted" style="margin-top:0">Type a name, press Make code, and have that person scan it with their phone camera. ' +
+      'A code works once and expires after 15 minutes.</p>' +
+    '<div class="row">' +
+      '<div class="fld" style="flex:1;min-width:180px"><label>Operator name</label><input id="phName" maxlength="60" placeholder="First L."></div>' +
+      '<button class="btn pri" id="phAdd" style="align-self:flex-end">Make code</button>' +
+    '</div>' +
+    '<div id="phCode"></div>' +
+    (rows ? '<div style="overflow-x:auto"><table style="margin-top:12px"><thead><tr><th class="l">Operator</th><th>Status</th><th class="l">Device</th><th class="l">Last sign-in</th><th>Blocked, 7 days</th><th>&nbsp;</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+          : '<p class="muted">No phones registered yet.</p>') +
+
+    '<h3 style="margin-top:18px">Rules for operators</h3>' +
+    '<p style="margin:6px 0"><label><input type="checkbox" style="width:auto;margin-right:6px" id="phReq"'+(d.requirePhone?' checked':'')+'> Only registered phones can open a reel tag</label></p>' +
+    '<p style="margin:6px 0"><label><input type="checkbox" style="width:auto;margin-right:6px" id="phNet"'+(d.enforceNetwork?' checked':'')+'> Only work on the plant network</label></p>' +
+    '<div class="row">' +
+      '<div class="fld" style="flex:1;min-width:220px"><label>Plant network addresses, separated by commas</label><input id="phNets" value="'+attr(d.networks)+'"></div>' +
+      '<button class="btn sm" id="phAddNet" style="align-self:flex-end"'+(d.myIp?'':' disabled')+'>Add the network I&rsquo;m on</button>' +
+      '<button class="btn sm pri" id="phSave" style="align-self:flex-end">Save rules</button>' +
+    '</div>' +
+    '<p class="muted" style="font-size:10.5px">You are on <b>'+esc(d.myIp || 'an address the server cannot see')+'</b>. ' +
+      'Only press Add while connected to the plant Wi-Fi. Admin and Quality logins work from anywhere, so you can fix this from home if the plant&rsquo;s address changes.</p>' +
+
+    '<h3 style="margin-top:18px">Activity</h3>' +
+    '<div class="row">' +
+      '<div class="fld" style="min-width:180px"><label>Show</label><select id="phWho"><option value="">Everyone</option>' +
+        d.phones.map(function(p){ return '<option value="'+attr(p.id)+'">'+esc(p.name)+'</option>'; }).join('') + '</select></div>' +
+      '<label style="align-self:flex-end;padding-bottom:8px"><input type="checkbox" style="width:auto;margin-right:6px" id="phBlk"> Blocked attempts only</label>' +
+    '</div><div id="phLog"></div>';
+
+  bindPhones(root, d);
+  loadActivity();
+}
+
+function showSetupCode(res){
+  var qr = qrcode(0, 'M'); qr.addData(setupUrlFor(res.code, res.name)); qr.make();
+  E('phCode').innerHTML =
+    '<div style="text-align:center;padding:14px 0">' +
+      '<div style="display:inline-block;background:#fff;padding:10px">'+qr.createSvgTag({cellSize: 5, margin: 2})+'</div>' +
+      '<div style="font-size:18px;font-weight:700;margin-top:6px">'+esc(res.name)+'</div>' +
+      '<div class="muted">Works once. Expires '+esc(fmtTime(res.expiresAt))+'</div>' +
+      '<button class="btn sm" id="phCodeDone" style="margin-top:8px">Done</button>' +
+    '</div>';
+  E('phCodeDone').addEventListener('click', loadPhones);
+}
+
+function bindPhones(root, d){
+  function fail(err){ if (!err.sessionExpired) toast(err.message, true); }
+  // The list is refreshed first so the new row is there, then the code is drawn into it.
+  function makeCode(args){
+    return apiPost('phoneCode', args).then(function(res){ return loadPhones().then(function(){ showSetupCode(res); }); });
+  }
+  E('phAdd').addEventListener('click', function(){
+    var b = E('phAdd'); b.disabled = true;
+    makeCode({name: E('phName').value}).catch(function(err){ b.disabled = false; fail(err); });
+  });
+  qsa('[data-ph-code]', root).forEach(function(b){ b.addEventListener('click', function(){ makeCode({id: b.dataset.phCode}).catch(fail); }); });
+  qsa('[data-ph-act]', root).forEach(function(b){ b.addEventListener('click', function(){
+    E('phWho').value = b.dataset.phAct; loadActivity(); E('phLog').scrollIntoView({block: 'nearest'});
+  }); });
+  qsa('[data-ph-on]', root).forEach(function(b){ b.addEventListener('click', function(){
+    apiPost('phoneSetActive', {id: b.dataset.phOn, active: b.dataset.to === '1'}).then(loadPhones).catch(fail);
+  }); });
+  qsa('[data-ph-del]', root).forEach(function(b){ b.addEventListener('click', function(){
+    if (!confirm('Delete this phone? It stops working right away. Its activity history is kept.')) return;
+    apiPost('phoneDelete', {id: b.dataset.phDel}).then(loadPhones).catch(fail);
+  }); });
+  E('phAddNet').addEventListener('click', function(){
+    // An IPv6 phone has its own address within the site's /64, so the block is what to allow.
+    var ip = d.myIp;
+    if (ip.indexOf(':') >= 0){
+      var halves = ip.split('::'), left = halves[0] ? halves[0].split(':') : [], right = halves[1] ? halves[1].split(':') : [];
+      while (halves.length > 1 && left.length + right.length < 8) left.push('0');
+      ip = left.concat(right).slice(0, 4).join(':') + '::/64';
+    }
+    var have = E('phNets').value.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+    if (have.indexOf(ip) < 0) have.push(ip);
+    E('phNets').value = have.join(', ');
+  });
+  E('phSave').addEventListener('click', function(){
+    var req = E('phReq').checked;
+    if (req && !d.requirePhone && !confirm('Require registered phones?\n\nAnyone signed in by scanning a tag with an unregistered device, including shop tablets, is signed out now.')) return;
+    apiPost('phoneRules', {require: req, enforce: E('phNet').checked, networks: E('phNets').value})
+      .then(function(){ toast('Rules saved'); return loadPhones(); }).catch(fail);
+  });
+  E('phWho').addEventListener('change', function(){ loadActivity(); });
+  E('phBlk').addEventListener('change', function(){ loadActivity(); });
+}
+
+var ACTIVITY_LABELS = {
+  api_get_pipe:'Opened reel', api_phone_login:'Signed in', api_phone_enroll:'Registered phone', api_qr_login:'Scanned a tag',
+  api_add_readings:'Saved readings', api_add_thickness_check:'Saved thickness check', api_add_note:'Added note',
+  api_add_photo:'Added photo', api_add_material_usage:'Logged material', api_add_problem_report:'Reported problem',
+  api_start_section:'Started section', api_set_section_status:'Changed section status', api_request_void:'Asked to void an entry',
+  api_start_downtime:'Started downtime', api_end_downtime:'Ended downtime', api_phone_code:'Made a phone setup code',
+  api_phone_rules:'Changed phone rules', api_phone_set_active:'Turned a phone on or off', api_phone_delete:'Deleted a phone'
+};
+function activityLabel(a){ return ACTIVITY_LABELS[a] || String(a).replace(/^api_/, '').replace(/_/g, ' ').replace(/^./, function(c){ return c.toUpperCase(); }); }
+
+function loadActivity(before){
+  var box = E('phLog'); if (!box) return;
+  if (!before){ STATE.activity = []; box.innerHTML = '<p class="muted">Loading&hellip;</p>'; }
+  var who = E('phWho').value, blk = E('phBlk').checked;
+  return apiGet('activity', {phone: who, blocked: blk, before: before || null}).then(function(d){
+    // The filter may have moved on while this was in flight.
+    if (!E('phLog') || E('phWho').value !== who || E('phBlk').checked !== blk) return;
+    STATE.activity = STATE.activity.concat(d.rows);
+    E('phLog').innerHTML = !STATE.activity.length ? '<p class="muted">Nothing recorded yet.</p>' :
+      '<div style="overflow-x:auto"><table><thead><tr><th class="l">Time</th><th class="l">Who</th><th class="l">What</th><th class="l">Reel</th><th class="l">Address</th></tr></thead><tbody>' +
+      STATE.activity.map(function(a){
+        return '<tr><td class="l">'+esc(fmtTime(a.ts))+'</td><td class="l">'+esc(a.who)+'</td>' +
+          '<td class="l">'+(a.blocked ? '<span class="flag">Blocked:</span> '+esc(a.detail) : esc(activityLabel(a.action)))+'</td>' +
+          '<td class="l">'+esc(a.pipe)+'</td><td class="l">'+esc(a.ip)+'</td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      (d.rows.length === 100 ? '<button class="btn sm" id="phMore" style="margin-top:8px">Show older</button>' : '');
+    var more = E('phMore');
+    if (more) more.addEventListener('click', function(){ more.disabled = true; loadActivity(d.rows[d.rows.length-1].id); });
+  }).catch(function(err){ if (!err.sessionExpired && E('phLog')) E('phLog').innerHTML = '<p class="flag">'+esc(err.message)+'</p>'; });
 }
 
 /* ============================= ADMIN PANEL ============================= */
@@ -2167,6 +2436,11 @@ function renderAdmin(){
   '</section>' +
 
   '<section class="card">' +
+    '<h2>Operator phones</h2>' +
+    '<div id="phonesRoot"><p class="muted">Loading&hellip;</p></div>' +
+  '</section>' +
+
+  '<section class="card">' +
     '<h2>Operator QR key</h2>' +
     '<p class="muted" style="margin-top:0">Every reel tag you print carries this key, and scanning a tag is what signs an operator in. ' +
       'Rotating it immediately blocks every tag already out on the floor &mdash; you would have to reprint them &mdash; so only rotate if a tag has gone somewhere it shouldn&rsquo;t.</p>' +
@@ -2219,6 +2493,7 @@ function renderAdmin(){
   '</section>';
 
   bindAdminControls(root);
+  loadPhones();
 }
 
 function bindAdminControls(root){
@@ -2392,7 +2667,7 @@ function viewHomeOperator(){
     '<h2>Your name</h2>' +
     '<p class="muted" style="margin-top:0;font-size:10.5px">Goes on every reading, note and photo you log.</p>' +
     '<div class="row">' +
-      '<div class="fld" style="flex:1"><input id="opNameInput" value="'+esc(getOperatorName())+'" placeholder="First L."></div>' +
+      '<div class="fld" style="flex:1"><input id="opNameInput" value="'+attr(getOperatorName())+'" placeholder="First L."'+(AUTH.account.phoneName?' disabled':'')+'></div>' +
       '<button class="btn sm" id="saveNameBtn" style="align-self:flex-end">Save</button>' +
     '</div>' +
   '</section>';
@@ -9550,12 +9825,28 @@ document.addEventListener('click', function(ev){
 
   setInterval(checkConnection, 30000);
 
+  // Scanning a setup code while this page is already open only changes the part after
+  // the '#', which does not reload anything by itself.
+  window.addEventListener('hashchange', function(){ if (setupFromUrl()) location.reload(); });
+  var setup = setupFromUrl();
+  if (setup){
+    if (isSignedIn()) clearAuth();
+    renderNav();
+    showPhoneSetup(setup);
+    return;
+  }
+
   // A scanned tag: trade its key for an operator session, then get the key out of the
   // address bar. Done before anything renders so the login screen never flashes.
   if (qrKey){
     scrubKeyFromUrl();
     checkConnection();
     tryQrLogin(qrKey, urlPipe);
+    return;
+  }
+
+  if (!isSignedIn() && phoneKey()){
+    phoneSignIn(urlPipe);
     return;
   }
 
