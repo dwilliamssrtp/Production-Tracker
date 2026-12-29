@@ -4314,6 +4314,26 @@ function extruderTempRowHtml(label, temps, keys){
   return '<tr><th style="text-align:left;white-space:nowrap">' + esc(label) + '</th>' + cells + '</tr>';
 }
 
+/* Screw speed, barrel pressure and melt from the PLC. A dash means no usable reading,
+ * for example a broken melt thermocouple, which is not the same as zero. */
+function extruderReadingsHtml(ex){
+  if (!ex) return '';
+  var sizes = ['3.5','2.0','1.25'], rows = '', any = false;
+  function cell(v, digits, unit){
+    if (v === null || v === undefined) return '<td class="muted">&mdash;</td>';
+    any = true;
+    return '<td>' + esc(Number(v).toFixed(digits)) + unit + '</td>';
+  }
+  for (var i = 0; i < sizes.length; i++){
+    var x = ex[sizes[i]] || {};
+    rows += '<tr><th style="text-align:left;white-space:nowrap">' + sizes[i] + ' in</th>' +
+      cell(x.Rpm, 1, '') + cell(x.Psi, 0, ' psi') + cell(x.Melt, 0, '&deg;F') + '</tr>';
+  }
+  if (!any) return '';
+  return '<table class="tbl" style="margin-top:10px"><thead><tr><th style="text-align:left">Extruder</th>' +
+    '<th>Screw RPM</th><th>Barrel pressure</th><th>Melt temp</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
 /* Footage on the counter when it was zeroed: everything the puller ran since the reset
  * before it, good pipe and scrap together. The counter also zeroes if the PLC loses
  * power, and that looks the same from here. */
@@ -4380,6 +4400,7 @@ function extruderLiveInnerHtml(){
           (!L.PlcAt ? '' :
             '<div class="kpi"><b>PLC feed</b><span>' + extruderAgeHtml(L.PlcAt) + '</span></div>') +
         '</div>' +
+        extruderReadingsHtml(L.Extruders) +
         extruderResetsHtml(L.Machine, d.resetInfo) +
       '</div>';
   }
