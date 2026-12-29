@@ -22,6 +22,15 @@
           --band:#f2f2f2;--field:#fff;--accent:#0b3d62;
           --good:#0ca30c;--warn:#c98500;--crit:#d03b3b;--blue:#2a78d6;}
 
+  /* Extruder history chart lines, in fixed order. Separate steps for light and dark. */
+  :root{--exh1:#257de0;--exh2:#f47230;--exh3:#00b894;--exh4:#f2a600;--exh5:#ee7fac;}
+  @media (prefers-color-scheme: dark){:root{--exh1:#338ced;--exh2:#e76624;--exh3:#00a888;--exh4:#d28e05;--exh5:#e24d8b;}}
+  :root[data-theme="dark"]{--exh1:#338ced;--exh2:#e76624;--exh3:#00a888;--exh4:#d28e05;--exh5:#e24d8b;}
+  :root[data-theme="light"]{--exh1:#257de0;--exh2:#f47230;--exh3:#00b894;--exh4:#f2a600;--exh5:#ee7fac;}
+  .exh-key{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle;}
+  .exh-tip{position:absolute;top:8px;pointer-events:none;background:var(--band);border:1px solid var(--line);
+    border-radius:4px;padding:6px 8px;font-size:11px;line-height:1.5;white-space:nowrap;font-variant-numeric:tabular-nums;}
+
   *{box-sizing:border-box;}
   body{background:var(--bg);color:var(--ink);
     font:13px/1.4 "Segoe UI",Arial,Helvetica,sans-serif;margin:0;}
@@ -893,6 +902,7 @@ function supaRoute(action, a){
      * api_extruder_push with its own device key and no session. This is the read side. */
     case 'extruderStatus': return ['api_extruder_status', {p_token: t}];
     case 'extruderResets': return ['api_extruder_resets', {p_token: t, p_days: 7}];
+    case 'extruderHistory': return ['api_extruder_history', {p_token: t, p_from: a.from, p_to: a.to, p_step: a.step}];
 
     /* Braider telemetry. The agent itself never calls these — it posts to
      * api_braider_push with its own device key and no session. These are the
@@ -1916,7 +1926,7 @@ function reloadPipe(pipeCode){
 // (ACTION_ROLES in Code.gs), so this is about never showing an operator a dead end —
 // including if one hand-edits the URL or a stale button survives a role change.
 var ADMIN_VIEWS = ['controller', 'controllerNew', 'addPipe', 'tagPrinted',
-                   'dashboard', 'woDashboard', 'pipeDetail', 'timers', 'tv', 'reports', 'archive', 'admin'];
+                   'dashboard', 'woDashboard', 'pipeDetail', 'timers', 'tv', 'reports', 'archive', 'admin', 'exHistory'];
 
 function go(view, opts){
   leaveTVIfActive();
@@ -2007,6 +2017,7 @@ function render(){
   else if (STATE.view === 'reports') app.innerHTML = viewReports();
   else if (STATE.view === 'archive') app.innerHTML = viewArchive();
   else if (STATE.view === 'home') app.innerHTML = viewHome();
+  else if (STATE.view === 'exHistory') app.innerHTML = viewExHistory();
   else if (STATE.view === 'controller') { ensureScales(); app.innerHTML = viewController(false); }
   else if (STATE.view === 'controllerNew') { ensureScales(); app.innerHTML = viewController(true); }
   else if (STATE.view === 'addPipe') app.innerHTML = viewAddPipe();
@@ -2685,6 +2696,7 @@ function viewHomeAdmin(){
   '<section class="card">' +
     '<h2>Extruder line</h2>' +
     '<div id="exLiveRoot"><p class="muted">Loading&hellip;</p></div>' +
+    '<button class="btn" data-nav="exHistory" style="margin-top:10px">History</button>' +
   '</section>' +
   '<section class="card no-print">' +
     '<h2>Settings</h2>' +
@@ -4241,6 +4253,307 @@ function productionTimerCardHtml(wo, pipe, sec){
 /* The card appears on two pages that keep the reel in different places: the
  * operator view in STATE.pipe/STATE.workOrder, the dashboard reel detail in
  * STATE.pdData. Whoever renders the card sets STATE.braiderCtx first. */
+
+/* ===================== EXTRUDER HISTORY =====================
+ *
+ * Past readings for the extruder line: pick dates, see charts, download a CSV.
+ * The charts draw averages over a time step that grows with the range. Lowest and
+ * highest come from every stored reading, so a short spike still shows in the table.
+ *
+ * Long ranges are fetched a week at a time (a day at a time for the download): the
+ * database stops any one request after 3 seconds, and a running line stores a reading
+ * every 10 seconds. */
+var EXH_MAX_DAYS = 31;
+var EXH_GROUPS = {
+  temps: {label: 'Barrel temps', since: 'Barrel temperatures start December 5, 2026.', charts: [
+    {title: '3.5 in barrel', unit: '°F', dec: 0, span: 20, s: [['t35_bl1','Zone 1'],['t35_bl2','Zone 2'],['t35_bl3','Zone 3'],['t35_bl4','Zone 4'],['t35_bl5','Zone 5']]},
+    {title: '2.0 in barrel', unit: '°F', dec: 0, span: 20, s: [['t20_bl1','Zone 1'],['t20_bl2','Zone 2'],['t20_bl3','Zone 3']]},
+    {title: '1.25 in barrel', unit: '°F', dec: 0, span: 20, s: [['t125_bl1','Zone 1'],['t125_bl2','Zone 2'],['t125_bl3','Zone 3']]}
+  ]},
+  process: {label: 'RPM, pressure, melt', since: 'These readings start December 29, 2026.', charts: [
+    {title: 'Screw speed', unit: 'RPM', dec: 1, zero: true, span: 5, s: [['ext35_rpm','3.5 in'],['ext20_rpm','2.0 in'],['ext125_rpm','1.25 in']]},
+    {title: 'Barrel pressure', unit: 'psi', dec: 0, zero: true, span: 50, s: [['bl_psi','3.5 in'],['ext20_psi','2.0 in'],['ext125_psi','1.25 in']]},
+    {title: 'Melt temperature', unit: '°F', dec: 0, span: 20, s: [['bl_melt','3.5 in'],['ext20_melt','2.0 in'],['ext125_melt','1.25 in']]}
+  ]},
+  line: {label: 'Speed & footage', since: 'These readings start December 29, 2026.', charts: [
+    {title: 'Line speed', unit: 'ft/min', dec: 1, zero: true, span: 5, s: [['speed_fpm','Puller']]},
+    {title: 'Footage counter', unit: 'ft', dec: 0, zero: true, span: 10, s: [['footage_ft','Counter']]}
+  ]}
+};
+
+function exhPad(n){ return (n < 10 ? '0' : '') + n; }
+function exhDayStr(d){ return d.getFullYear() + '-' + exhPad(d.getMonth()+1) + '-' + exhPad(d.getDate()); }
+/* Midnight local time, n days on. Built from parts so a daylight-saving change is right. */
+function exhDay(str, n){ var p = str.split('-'); return new Date(+p[0], p[1]-1, +p[2] + (n || 0)); }
+function exhDays(h){ return Math.round((exhDay(h.to) - exhDay(h.from)) / 86400000) + 1; }
+function exhPreset(n){ var now = new Date(); return {to: exhDayStr(now), from: exhDayStr(new Date(now.getFullYear(), now.getMonth(), now.getDate()-n+1))}; }
+function exhState(){
+  if (!STATE.exHist){
+    var p = exhPreset(7);
+    STATE.exHist = {from: p.from, to: p.to, tab: 'temps', data: null, error: '', loading: false, seq: 0};
+  }
+  return STATE.exHist;
+}
+
+function viewExHistory(){
+  var h = exhState();
+  return '' +
+  '<section class="card">' +
+    '<h2>Extruder line history</h2>' +
+    '<div class="row" style="align-items:flex-end">' +
+      [[1,'Today'],[7,'7 days'],[14,'14 days'],[31,'31 days']].map(function(p){
+        return '<button class="btn sm" data-exh-days="' + p[0] + '">' + p[1] + '</button>';
+      }).join('') +
+      '<div class="fld"><label for="exhFrom">From</label><input type="date" id="exhFrom" value="' + attr(h.from) + '"></div>' +
+      '<div class="fld"><label for="exhTo">To</label><input type="date" id="exhTo" value="' + attr(h.to) + '"></div>' +
+      '<button class="btn pri" id="exhCsv">Download</button>' +
+      '<button class="btn" data-nav="home">Back</button>' +
+    '</div>' +
+    '<p class="muted" id="exhNote" style="margin:8px 0 0;min-height:18px"></p>' +
+  '</section>' +
+  '<div class="tabs" id="exhTabs">' + Object.keys(EXH_GROUPS).map(function(k){
+    return '<button data-exh-tab="' + k + '">' + esc(EXH_GROUPS[k].label) + '</button>';
+  }).join('') + '</div>' +
+  '<div id="exhBody"></div>';
+}
+
+function bindExHistory(){
+  var h = exhState();
+  document.querySelectorAll('[data-exh-days]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var p = exhPreset(+b.dataset.exhDays);
+      E('exhFrom').value = h.from = p.from; E('exhTo').value = h.to = p.to;
+      exhLoad();
+    });
+  });
+  function dates(){
+    var f = E('exhFrom').value, t = E('exhTo').value;
+    if (!f || !t) return;               // half-typed date
+    h.from = f; h.to = t; exhLoad();
+  }
+  E('exhFrom').addEventListener('change', dates);
+  E('exhTo').addEventListener('change', dates);
+  E('exhCsv').addEventListener('click', exhDownload);
+  document.querySelectorAll('[data-exh-tab]').forEach(function(b){
+    b.addEventListener('click', function(){ h.tab = b.dataset.exhTab; exhRender(); });
+  });
+  exhLoad();
+}
+window.addEventListener('resize', function(){
+  if (STATE.view !== 'exHistory') return;
+  clearTimeout(exhRender.t); exhRender.t = setTimeout(exhRender, 150);
+});
+
+function exhProblem(h){
+  var n = exhDays(h);
+  if (n < 1) return 'The From date is after the To date.';
+  if (n > EXH_MAX_DAYS) return 'Pick ' + EXH_MAX_DAYS + ' days or less. You have ' + n + ' selected.';
+  return '';
+}
+
+/* One request per slice of days, in order, joined into one set of rows. */
+function exhFetch(from, to, step, sliceDays, onSlice){
+  var days = exhDays({from: from, to: to}), out = {step: step, cols: null, rows: [], range: null}, i = 0;
+  function next(){
+    if (i >= days) return Promise.resolve(out);
+    var a = exhDay(from, i), b = exhDay(from, Math.min(i + sliceDays, days));
+    if (onSlice) onSlice(i + 1, days);
+    i += sliceDays;
+    if (a > new Date()) return Promise.resolve(out);
+    return apiGet('extruderHistory', {from: a.toISOString(), to: b.toISOString(), step: step}).then(function(d){
+      out.cols = d.cols;
+      for (var r = 0; r < d.rows.length; r++) out.rows.push(d.rows[r]);
+      out.range = !out.range ? d.range : out.range.map(function(x, k){
+        var y = d.range[k];
+        return [x[0] === null ? y[0] : y[0] === null ? x[0] : Math.min(x[0], y[0]),
+                x[1] === null ? y[1] : y[1] === null ? x[1] : Math.max(x[1], y[1])];
+      });
+      return next();
+    });
+  }
+  return next();
+}
+
+function exhLoad(){
+  var h = exhState(), seq = ++h.seq;
+  h.error = exhProblem(h);
+  if (h.error){ h.loading = false; h.data = null; exhRender(); return; }
+  var n = exhDays(h), step = n <= 1 ? 60 : n <= 3 ? 300 : n <= 7 ? 600 : n <= 14 ? 1800 : 3600;
+  h.loading = true; exhRender();
+  exhFetch(h.from, h.to, step, 7).then(function(d){
+    if (seq !== h.seq) return;          // the dates changed while this was loading
+    h.loading = false; h.data = d; d.from = h.from; d.to = h.to; exhRender();
+  }).catch(function(err){
+    if (seq !== h.seq || (err && err.sessionExpired)) return;
+    h.loading = false; h.data = null; h.error = err.message; exhRender();
+  });
+}
+
+function exhRender(){
+  var body = E('exhBody');
+  if (!body) return;
+  var h = exhState(), g = EXH_GROUPS[h.tab], d = h.data;
+  document.querySelectorAll('[data-exh-tab]').forEach(function(b){ b.classList.toggle('active', b.dataset.exhTab === h.tab); });
+  document.querySelectorAll('[data-exh-days]').forEach(function(b){
+    var p = exhPreset(+b.dataset.exhDays), on = p.from === h.from && p.to === h.to;
+    b.style.borderColor = b.style.color = on ? 'var(--accent)' : '';
+    b.setAttribute('aria-pressed', on);
+  });
+  if (!exhDownload.busy) E('exhCsv').disabled = !!h.error || h.loading || !d || !d.rows.length;
+  E('exhNote').className = h.error ? 'flag' : 'muted';
+  E('exhNote').textContent = h.error || (h.loading ? 'Loading…' : d && d.rows.length ?
+    'Each point is the average over ' + (d.step < 3600 ? (d.step / 60) + (d.step === 60 ? ' minute' : ' minutes') : '1 hour') +
+    '. Lowest and highest use every reading.' : '');
+  body.style.opacity = h.loading && d ? '.5' : '';
+  if (!d){ body.innerHTML = ''; return; }
+  body.innerHTML = '';
+  g.charts.forEach(function(c){
+    var card = document.createElement('section');
+    card.className = 'card';
+    body.appendChild(card);
+    exhChart(card, c, d, g.since);
+  });
+}
+
+function exhTicks(lo, hi, want){
+  var raw = (hi - lo) / want, p = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), f = raw / p;
+  var s = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p, out = [], v = Math.floor(lo / s) * s;
+  for (; ; v += s){ out.push(+v.toFixed(6)); if (v >= hi - 1e-9) break; }
+  return out;
+}
+function exhNum(v, dec){ return Number(v).toLocaleString('en-US', {minimumFractionDigits: dec, maximumFractionDigits: dec}); }
+
+function exhTimeTicks(from, to, width){
+  var days = exhDays({from: from, to: to}), out = [], i, d, most = Math.max(2, Math.floor(width / 70));
+  if (days <= 2){
+    var hrs = [1,2,3,4,6,12,24].filter(function(x){ return days * 24 / x <= most; })[0] || 24;
+    for (i = 0; i <= days * 24; i += hrs){
+      d = exhDay(from); d.setHours(i);
+      out.push([d, d.getHours() ? d.toLocaleTimeString([], {hour: 'numeric'}) : d.toLocaleDateString([], {month: 'short', day: 'numeric'})]);
+    }
+  } else {
+    var every = Math.ceil(days / most);
+    for (i = 0; i < days; i += every){ d = exhDay(from, i); out.push([d, d.toLocaleDateString([], {month: 'short', day: 'numeric'})]); }
+  }
+  return out;
+}
+
+function exhChart(card, c, d, since){
+  var idx = c.s.map(function(s){ return d.cols ? d.cols.indexOf(s[0]) : -1; });
+  var lo = Infinity, hi = -Infinity;
+  d.rows.forEach(function(r){ idx.forEach(function(k){
+    var v = r[k+1]; if (k >= 0 && v !== null){ if (v < lo) lo = v; if (v > hi) hi = v; }
+  }); });
+  var head = '<h3>' + esc(c.title) + ' <span class="muted" style="font-weight:400">' + esc(c.unit) + '</span></h3>';
+  if (lo === Infinity){
+    card.innerHTML = head + '<p class="muted" style="margin:0">Nothing recorded for these dates. ' + esc(since) + '</p>';
+    return;
+  }
+  if (c.zero) lo = Math.min(0, lo);
+  if (hi - lo < c.span){ if (c.zero) hi = lo + c.span; else { var mid = (hi + lo) / 2; lo = mid - c.span/2; hi = mid + c.span/2; } }
+
+  var W = Math.max(280, card.clientWidth - 30), H = 200, L = 46, R = 10, T = 8, B = 22;
+  var yt = exhTicks(lo, hi, 4), y0 = yt[0], y1 = yt[yt.length-1];
+  var t0 = exhDay(d.from) / 1000, t1 = exhDay(d.to, 1) / 1000;
+  function X(t){ return L + (t - t0) / (t1 - t0) * (W - L - R); }
+  function Y(v){ return T + (y1 - v) / (y1 - y0) * (H - T - B); }
+
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" style="display:block;max-width:100%;touch-action:pan-y" tabindex="0" role="img" aria-label="' +
+    attr(c.title + ' over time. Arrow keys step through the readings.') + '">';
+  yt.forEach(function(v){
+    svg += '<line x1="' + L + '" x2="' + (W-R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="var(--hair)"/>' +
+      '<text x="' + (L-6) + '" y="' + (Y(v)+3.5) + '" text-anchor="end" font-size="10" fill="var(--mut)">' + exhNum(v, yt[1]-yt[0] < 1 ? 1 : 0) + '</text>';
+  });
+  exhTimeTicks(d.from, d.to, W - L - R).forEach(function(k){
+    var x = X(k[0] / 1000);
+    if (x > W - R - 14) return;
+    svg += '<text x="' + x + '" y="' + (H-6) + '" text-anchor="' + (x < L + 20 ? 'start' : 'middle') + '" font-size="10" fill="var(--mut)">' + esc(k[1]) + '</text>';
+  });
+  // A break in the line means nothing was recorded, rather than a value drawn through it.
+  var gap = Math.max(d.step * 2.5, 300);
+  for (var s = c.s.length - 1; s >= 0; s--){
+    var path = '', last = null;
+    d.rows.forEach(function(r){
+      var v = r[idx[s]+1];
+      if (v === null) return;
+      var pt = X(r[0]).toFixed(1) + ' ' + Y(v).toFixed(1);
+      path += last !== null && r[0] - last <= gap ? 'L' + pt : 'M' + pt + 'h.01';
+      last = r[0];
+    });
+    svg += '<path d="' + path + '" fill="none" stroke="var(--exh' + (s+1) + ')" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+  }
+  svg += '<line class="exh-x" y1="' + T + '" y2="' + (H-B) + '" stroke="var(--mut)" visibility="hidden"/></svg>';
+
+  function keyed(i){ return '<i class="exh-key" style="background:var(--exh' + (i+1) + ')"></i>' + esc(c.s[i][1]); }
+  function range(which){ return c.s.map(function(_, i){
+    var v = d.range[idx[i]][which];
+    return v === null ? '<td class="muted">&mdash;</td>' : '<td>' + exhNum(v, c.dec) + '</td>';
+  }).join(''); }
+  card.innerHTML = head + '<div style="position:relative">' + svg + '<div class="exh-tip" hidden></div></div>' +
+    '<table class="tbl" style="margin-top:6px"><thead><tr><th></th>' + c.s.map(function(_, i){ return '<th>' + keyed(i) + '</th>'; }).join('') +
+    '</tr></thead><tbody><tr><th style="text-align:left">Lowest</th>' + range(0) + '</tr>' +
+    '<tr><th style="text-align:left">Highest</th>' + range(1) + '</tr></tbody></table>';
+
+  var el = card.querySelector('svg'), tip = card.querySelector('.exh-tip'), line = card.querySelector('.exh-x');
+  var pts = d.rows.filter(function(r){ return idx.some(function(k){ return r[k+1] !== null; }); }), at = pts.length - 1;
+  function show(i){
+    at = Math.max(0, Math.min(pts.length - 1, i));
+    var r = pts[at], x = X(r[0]);
+    line.setAttribute('x1', x); line.setAttribute('x2', x); line.setAttribute('visibility', 'visible');
+    tip.innerHTML = '<div class="muted">' + esc(new Date(r[0]*1000).toLocaleString([], {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'})) + '</div>' +
+      c.s.map(function(_, k){ var v = r[idx[k]+1];
+        return '<div>' + '<b>' + (v === null ? '&mdash;' : exhNum(v, c.dec)) + '</b> ' + keyed(k) + '</div>'; }).join('');
+    tip.hidden = false;
+    tip.style.left = (x > W / 2 ? x - tip.offsetWidth - 10 : x + 10) + 'px';
+  }
+  function hide(){ tip.hidden = true; line.setAttribute('visibility', 'hidden'); }
+  function move(ev){
+    var box = el.getBoundingClientRect(), t = t0 + ((ev.clientX - box.left) * W / box.width - L) / (W - L - R) * (t1 - t0);
+    var a = 0, b = pts.length - 1;
+    while (b - a > 1){ var m = (a + b) >> 1; if (pts[m][0] < t) a = m; else b = m; }
+    show(Math.abs(pts[a][0] - t) <= Math.abs(pts[b][0] - t) ? a : b);
+  }
+  el.addEventListener('pointermove', move);
+  el.addEventListener('pointerdown', move);
+  el.addEventListener('pointerleave', hide);
+  el.addEventListener('blur', hide);
+  el.addEventListener('keydown', function(ev){
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault(); show(tip.hidden ? at : at + (ev.key === 'ArrowLeft' ? -1 : 1));
+  });
+}
+
+/* One line per minute, every column, whatever tab is open. */
+function exhCsvText(d){
+  var names = [], keep = [];
+  ['temps','line','process'].forEach(function(g){ EXH_GROUPS[g].charts.forEach(function(c){ c.s.forEach(function(s){
+    names.push((c.title + (c.s.length > 1 ? ' ' + s[1].toLowerCase() : '') + ' (' + c.unit.replace('°', 'deg ') + ')'));
+    keep.push(d.cols.indexOf(s[0]) + 1);
+  }); }); });
+  var out = ['Local time,' + names.join(',')];
+  d.rows.forEach(function(r){
+    var t = new Date(r[0] * 1000);
+    out.push(exhDayStr(t) + ' ' + exhPad(t.getHours()) + ':' + exhPad(t.getMinutes()) + ',' +
+      keep.map(function(k){ return r[k] === null ? '' : r[k]; }).join(','));
+  });
+  return out.join('\r\n') + '\r\n';
+}
+function exhDownload(){
+  var h = exhState(), from = h.from, to = h.to;
+  if (exhDownload.busy) return;
+  exhDownload.busy = true;
+  function label(txt, off){ var b = E('exhCsv'); if (b){ b.textContent = txt; b.disabled = off; } }
+  exhFetch(from, to, 60, 1, function(i, n){ label('Day ' + i + ' of ' + n, true); }).then(function(d){
+    if (!d.rows.length){ toast('Nothing recorded for these dates', true); return; }
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([exhCsvText(d)], {type: 'text/csv'}));
+    a.download = 'extruder-line_' + from + (to === from ? '' : '_to_' + to) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 10000);
+  }).catch(function(err){
+    if (!(err && err.sessionExpired)) toast('Download failed: ' + err.message, true);
+  }).then(function(){ exhDownload.busy = false; label('Download', false); });
+}
 
 /* ===================== EXTRUDER LINE (live) =====================
  *
@@ -9947,6 +10260,7 @@ function bindView(){
   else if (STATE.view === 'reports') bindReports();
   else if (STATE.view === 'archive') bindArchive();
   else if (STATE.view === 'home') bindHome();
+  else if (STATE.view === 'exHistory') bindExHistory();
   else if (STATE.view === 'controller') bindController(false);
   else if (STATE.view === 'controllerNew') bindController(true);
   else if (STATE.view === 'addPipe') bindAddPipe();
