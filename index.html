@@ -903,6 +903,7 @@ function supaRoute(action, a){
     case 'extruderStatus': return ['api_extruder_status', {p_token: t}];
     case 'extruderResets': return ['api_extruder_resets', {p_token: t, p_days: 7}];
     case 'extruderHistory': return ['api_extruder_history', {p_token: t, p_from: a.from, p_to: a.to, p_step: a.step}];
+    case 'extruderRun': return ['api_extruder_run', {p_token: t, p_pipe_code: a.pipeCode}];
 
     /* Braider telemetry. The agent itself never calls these — it posts to
      * api_braider_push with its own device key and no session. These are the
@@ -7560,10 +7561,10 @@ function loadReport(pipeCode, quiet){
     // and the block appears a moment later rather than holding up the page.
     // Re-rendering always preserves scroll here - the reader is already looking
     // at something by this point.
-    loadReportBraider(data).then(function(){
+    Promise.all([loadReportBraider(data), loadReportExtruder(data)]).then(function(){
       // Re-render for the reason as well as the figures: if the braider block
       // failed, the explanation is the only thing that will say so.
-      if (STATE.rpPipe === pipeCode && (STATE.rpBraiderDay || STATE.rpBraiderWhy))
+      if (STATE.rpPipe === pipeCode && (STATE.rpBraiderDay || STATE.rpBraiderWhy || STATE.rpExtruder))
         preserveScroll(renderReport);
     });
   }).catch(function(err){
@@ -8125,6 +8126,78 @@ function loadReportBraider(data){
   });
 }
 
+/* Extruder line readings for this reel's Baseline run. Fetched beside the report, like the
+ * braider figures. The server only counts time with the puller moving. */
+var RP_EXTRUDERS = [
+  {size: '3.5', role: 'Backer', zones: ['t35_bl1','t35_bl2','t35_bl3','t35_bl4','t35_bl5'], rpm: 'ext35_rpm', psi: 'bl_psi', melt: 'bl_melt', zoneRef: 'BL_TZ', rpmRef: 'BL_BackerRPM'},
+  {size: '2.0', role: 'Liner', zones: ['t20_bl1','t20_bl2','t20_bl3'], rpm: 'ext20_rpm', psi: 'ext20_psi', melt: 'ext20_melt', zoneRef: 'BL_LinerTZ', rpmRef: 'BL_LinerRPM'},
+  {size: '1.25', role: 'Bond', zones: ['t125_bl1','t125_bl2','t125_bl3'], rpm: 'ext125_rpm', psi: 'ext125_psi', melt: 'ext125_melt', zoneRef: 'BL_BondTZ', rpmRef: 'BL_BondRPM'}
+];
+function loadReportExtruder(data){
+  STATE.rpExtruder = null;
+  var pipe = data && data.pipe;
+  if (!pipe || !pipe.BL_StartedAt) return Promise.resolve();
+  return apiGet('extruderRun', {pipeCode: pipe.PipeCode}).then(function(d){
+    d.reel = pipe.PipeCode; if (STATE.rpPipe === pipe.PipeCode) STATE.rpExtruder = d;
+  }).catch(function(err){
+    if (STATE.rpPipe === pipe.PipeCode && !(err && err.sessionExpired)) STATE.rpExtruder = {error: err.message, reel: pipe.PipeCode};
+  });
+}
+
+/* Top of the Baseline summary: what the line's own counter says. */
+function rpExtruderKpisHtml(data){
+  var d = STATE.rpExtruder;
+  if (!d || d.reel !== data.pipe.PipeCode) return '';
+  if (d.error) return '<p class="muted" style="font-size:11px;margin:0 0 6px">Extruder figures unavailable &mdash; ' + esc(d.error) + '</p>';
+  if (d.Basis !== 'plc') return '';
+  var sp = (d.Values || {}).speed_fpm || [], target = Number(data.workOrder.BL_LineSpeed), notes = [];
+  if (d.Resets.length) notes.push('Footage counter reset ' + (d.Resets.length === 1 ? 'once' : d.Resets.length + ' times') + ' during this run: ' +
+    d.Resets.map(function(r){ return fmtNum(r.Ft, 0) + ' ft at ' + esc(fmtStamp(r.At)); }).join(', ') + '. The footage above adds up across resets.');
+  if (d.NoDataMin >= 2) notes.push('<span class="flag">No readings for ' + fmtHrsMin(d.NoDataMin) + ' of this run,</span> so running and stopped time leave that out.');
+  if (d.Others.length) notes.push('<span class="flag">' + d.Others.map(esc).join(', ') + ' also had Baseline open during this time,</span> so pipe for both may be counted here.');
+  return '<div class="kpis" style="margin-bottom:6px">' +
+      '<div class="kpi"><b>Footage run (PLC)</b><span>' + fmtNum(d.FootageFt, 0) + '</span><i>ft, good pipe and scrap</i></div>' +
+      '<div class="kpi"><b>Average line speed (PLC)</b><span>' + fmtNum(sp[0], 1) + '</span><i>ft/min while running' +
+        (target > 0 && sp[0] ? ' &middot; ' + Math.round(sp[0] / target * 100) + '% of target' : '') + '</i></div>' +
+      '<div class="kpi"><b>Running time (PLC)</b><span>' + fmtHrsMin(d.RunMin || 0) + '</span><i>puller moving</i></div>' +
+      '<div class="kpi"><b>Stopped time (PLC)</b><span>' + fmtHrsMin(d.StopMin || 0) + '</span><i>between first and last pipe</i></div>' +
+    '</div>' +
+    (notes.length ? '<p class="muted" style="font-size:11px;margin:0 0 6px">' + notes.join('<br>') + '</p>' : '');
+}
+
+function rpExtruderTableHtml(data){
+  var d = STATE.rpExtruder;
+  if (!d || d.error || !d.Basis || d.reel !== data.pipe.PipeCode) return '';
+  var V = d.Values || {}, wo = data.workOrder, plc = d.Basis === 'plc', idle = [], out = '';
+  function row(label, key, dp, unit, ref){
+    var v = V[key];
+    if (!v || v[3] === null) return '';
+    var t = ref ? wo[ref] : '';
+    return '<tr><th style="text-align:left;white-space:nowrap">' + label + ' <span class="muted" style="font-weight:400">' + unit + '</span></th>' +
+      '<td>' + (t === undefined || t === null || t === '' ? '<span class="muted">&mdash;</span>' : esc(t)) + '</td>' +
+      (plc ? '<td>' + fmtNum(v[0], dp) + '</td><td>' + fmtNum(v[1], dp) + '</td><td>' + fmtNum(v[2], dp) + '</td>' : '') +
+      '<td><b>' + fmtNum(v[3], dp) + '</b></td></tr>';
+  }
+  RP_EXTRUDERS.forEach(function(x){
+    // Cold barrel and a still screw: it was not part of this pipe, so its room
+    // temperature does not belong on the report.
+    var hot = x.zones.some(function(z){ return V[z] && V[z][plc ? 2 : 3] > 150; });
+    var turned = V[x.rpm] && V[x.rpm][2] > 0;
+    if (!hot && !turned){ idle.push(x.size + ' in'); return; }
+    out += '<tr><th colspan="' + (plc ? 6 : 3) + '" style="text-align:left;color:var(--accent)">' + x.size + ' in extruder &middot; ' + x.role + '</th></tr>' +
+      x.zones.map(function(z, i){ return row('Zone ' + (i+1), z, 0, '&deg;F', x.zoneRef + (i+1)); }).join('') +
+      (plc ? row('Melt', x.melt, 0, '&deg;F') + row('Screw speed', x.rpm, 1, 'RPM', x.rpmRef) + row('Barrel pressure', x.psi, 0, 'psi') : '');
+  });
+  if (!out) return '';
+  return rpFold('rpBlExt', 'Extruder settings during the run',
+    '<table class="tbl"><thead><tr><th></th><th>Recipe</th>' + (plc ? '<th>Average</th><th>Lowest</th><th>Highest</th>' : '') + '<th>Final</th></tr></thead><tbody>' + out + '</tbody></table>' +
+    '<p class="muted" style="font-size:10.5px;margin:4px 0 0">' +
+      (plc ? 'Counts only time with the puller moving. Final is the last reading while still making pipe, ' + esc(fmtStamp(d.LastRun)) + '.'
+           : 'Final is from the last OD reading, ' + esc(fmtStamp(d.LastRun)) + '. This reel ran before the PLC was connected, so there are no averages, RPM or pressures.') +
+      (idle.length ? ' Not used: ' + idle.join(', ') + '.' : '') + '</p>',
+    plc ? '' : 'final barrel temps only', false);
+}
+
 function rpSectionSummaryHtml(data, sec){
   var wo = data.workOrder, pipe = data.pipe;
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
@@ -8149,6 +8222,7 @@ function rpSectionSummaryHtml(data, sec){
   return '<section class="card">' +
     '<div class="row" style="margin-bottom:6px"><h3 style="margin:0">'+sec+'</h3>'+pillHtml(pipe[prefix+'_Status'])+'</div>' +
     (sec === 'Braidline' ? rpBraiderHtml(data) : '') +
+    (sec === 'Baseline' ? rpExtruderKpisHtml(data) : '') +
     '<div class="kpis">' +
       '<div class="kpi"><b>Length</b><span>'+fmtTol(actualLen)+'</span><i>of '+fmtTol(targetLen)+' ft target</i></div>' +
       timeCells +
@@ -8849,6 +8923,7 @@ function rpSectionDetailHtml(data, sec){
     // Braider telemetry, so it sits with the braider's other detail rather than
     // in Run summary, which compares all three sections.
     (sec === 'Braidline' ? rpBraiderStopsBlockHtml() : '') +
+    (sec === 'Baseline' ? rpExtruderTableHtml(data) : '') +
     rpFold(k+'Rdg', 'All readings', rpReadingsTableHtml(data.readings, sec, wo),
            plural(nAll, 'reading') + ' logged', true) +
     (sec !== 'Braidline'
