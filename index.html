@@ -892,6 +892,7 @@ function supaRoute(action, a){
     /* Extruder line telemetry. Same shape as the braider: the collector posts to
      * api_extruder_push with its own device key and no session. This is the read side. */
     case 'extruderStatus': return ['api_extruder_status', {p_token: t}];
+    case 'extruderResets': return ['api_extruder_resets', {p_token: t, p_days: 7}];
 
     /* Braider telemetry. The agent itself never calls these — it posts to
      * api_braider_push with its own device key and no session. These are the
@@ -4255,7 +4256,15 @@ function productionTimerCardHtml(wo, pipe, sec){
 function loadExtruderLive(){
   if (pollBusy('extruder')) return Promise.resolve();
   pollStart('extruder');
-  return apiGet('extruderStatus').then(function(d){
+  return Promise.all([
+    apiGet('extruderStatus'),
+    // Its own catch, so a reset-list problem never hides the temperatures.
+    apiGet('extruderResets').catch(function(err){
+      if (err && err.sessionExpired) throw err;
+      return {error: err.message};
+    })
+  ]).then(function(res){
+    var d = res[0]; d.resetInfo = res[1];
     pollDone('extruder');
     STATE.extruderError = null;
     if (!pollChanged('extruder', d)) return;
@@ -4305,6 +4314,27 @@ function extruderTempRowHtml(label, temps, keys){
   return '<tr><th style="text-align:left;white-space:nowrap">' + esc(label) + '</th>' + cells + '</tr>';
 }
 
+/* Footage on the counter when it was zeroed: everything the puller ran since the reset
+ * before it, good pipe and scrap together. The counter also zeroes if the PLC loses
+ * power, and that looks the same from here. */
+function extruderResetsHtml(machine, info){
+  if (!info) return '';
+  if (info.error) return '<p class="flag" style="margin:10px 0 0">Footage resets: ' + esc(info.error) + '</p>';
+  var list = (info.resets || []).filter(function(r){ return r.Machine === machine; });
+  if (!list.length) return '<p class="muted" style="margin:10px 0 0">No footage resets in the last 7 days.</p>';
+  var rows = '';
+  for (var i = 0; i < list.length; i++){
+    var r = list[i], at = new Date(r.At);
+    // The reset fell between two readings. Say so when they are far apart.
+    var gapMin = Math.round((at - new Date(r.LastSeen)) / 60000);
+    rows += '<tr><td style="text-align:left">' + esc(at.toLocaleString([], {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'})) +
+      (gapMin >= 2 ? ' <span class="flag">no readings for ' + esc(gapMin) + ' min before this</span>' : '') +
+      '</td><td><b>' + esc(Number(r.FootageBefore).toFixed(1)) + ' ft</b></td></tr>';
+  }
+  return '<table class="tbl" style="margin-top:10px"><thead><tr><th style="text-align:left">Footage reset, last 7 days</th>' +
+    '<th>Footage at reset</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
 function extruderLiveInnerHtml(){
   if (STATE.extruderError) return '<p class="flag">' + esc(STATE.extruderError) + '</p>';
   var d = STATE.extruder;
@@ -4350,6 +4380,7 @@ function extruderLiveInnerHtml(){
           (!L.PlcAt ? '' :
             '<div class="kpi"><b>PLC feed</b><span>' + extruderAgeHtml(L.PlcAt) + '</span></div>') +
         '</div>' +
+        extruderResetsHtml(L.Machine, d.resetInfo) +
       '</div>';
   }
   return out;
