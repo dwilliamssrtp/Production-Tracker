@@ -915,6 +915,10 @@ function supaRoute(action, a){
     case 'createBraiderDevice':  return ['api_create_braider_device', {p_token: t, p_name: a.name}];
     case 'updateBraiderDevice':  return ['api_update_braider_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
     case 'deleteBraiderDevice':  return ['api_delete_braider_device', {p_token: t, p_id: a.id}];
+    case 'extruderDevices':      return ['api_extruder_devices', {p_token: t}];
+    case 'createExtruderDevice': return ['api_create_extruder_device', {p_token: t, p_name: a.name}];
+    case 'updateExtruderDevice': return ['api_update_extruder_device', {p_token: t, p_id: a.id, p_name: a.name, p_active: a.active}];
+    case 'deleteExtruderDevice': return ['api_delete_extruder_device', {p_token: t, p_id: a.id}];
     case 'setBraiderReel':       return ['api_set_braider_reel', {p_token: t, p_machine: a.machine, p_pipe_code: a.pipeCode}];
     case 'setBraiderStopReason': return ['api_set_braider_stop_reason', {
       p_token: t, p_id: a.id, p_reason: a.reason, p_notes: a.notes || '', p_operator: a.operator || ''}];
@@ -1476,7 +1480,7 @@ var CARD_SHUT = readShutCards();
  * so nothing an operator depends on vanishes without them asking for it. */
 var CARD_SHUT_DEFAULT = {'setup-Baseline':1, 'setup-Braidline':1, 'setup-Coverline':1,
   // The Admin tab is a list of unrelated jobs, so it opens as a list of headings.
-  admScales:1, admComputers:1, admBraiders:1, admPhones:1, admQr:1, admLogins:1, admBackups:1, admPw:1};
+  admScales:1, admComputers:1, admBraiders:1, admExtruders:1, admPhones:1, admQr:1, admLogins:1, admBackups:1, admPw:1};
 
 function cardIsShut(key){
   return CARD_SHUT[key] !== undefined ? !!CARD_SHUT[key] : !!CARD_SHUT_DEFAULT[key];
@@ -2436,6 +2440,7 @@ function bindAdmin(){
   loadScaleAdmin();
   loadScaleDevices();
   loadBraiderDevices();
+  loadExtruderDevices();
   /* A live weight is the whole point of this screen - it is how you tell which
      physical scale is which - so it refreshes itself. The timer is cleared on
      the way out rather than left running behind every other view. */
@@ -2523,6 +2528,9 @@ function renderAdmin(){
   card('admBraiders', 'Braider agents',
     '<div id="brDevRoot"><p class="muted">Loading&hellip;</p></div>') +
 
+  card('admExtruders', 'Extruder computers',
+    '<div id="exDevRoot"><p class="muted">Loading&hellip;</p></div>') +
+
   card('admPhones', 'Operator phones',
     '<div id="phonesRoot"><p class="muted">Loading&hellip;</p></div>') +
 
@@ -2574,7 +2582,7 @@ function renderAdmin(){
   bindFolds(root);
   bindAdminControls(root);
   // Redrawing the panel empties these; refill them from what is already loaded.
-  renderScaleAdmin(); renderScaleDevices(); renderBraiderDevices();
+  renderScaleAdmin(); renderScaleDevices(); renderBraiderDevices(); renderExtruderDevices();
   loadPhones();
 }
 
@@ -3240,6 +3248,93 @@ function bindBraiderDevices(root){
       if (!confirm('Delete this braider agent? Its key stops working immediately and that laptop goes quiet until it gets a new one.')) return;
       apiPost('deleteBraiderDevice', {id: b.getAttribute('data-brdev-del')})
         .then(function(){ toast('Deleted.'); return loadBraiderDevices(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+}
+
+function renderExtruderDevices(){
+  var root = E('exDevRoot');
+  if (!root) return;
+  var devs = (STATE.extruderDevices && STATE.extruderDevices.devices) || null;
+  if (!devs) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
+
+  setCardNote('admExtruders', plural(devs.length, 'computer'));
+  var rows = devs.length ? devs.map(function(d){
+    var seen = d.LastSeen ? fmtTime(d.LastSeen) : '<span class="suspect">never</span>';
+    var key = d.Key
+      ? '<input readonly value="'+esc(d.Key)+'" style="width:100%;font-family:monospace;font-size:10px" onclick="this.select()">'
+      : '<span class="muted">not kept here &mdash; if it is lost, create a new one</span>';
+    return '<tr>' +
+      '<td class="l"><input data-exdev-name="'+esc(d.Id)+'" value="'+esc(d.Name)+'" style="width:100%"></td>' +
+      '<td class="l">'+key+'</td>' +
+      '<td class="l">'+seen+'</td>' +
+      '<td>'+(d.Active ? '<span class="ok">Active</span>' : '<span class="muted">Disabled</span>')+'</td>' +
+      '<td>' +
+        '<button class="btn sm" data-exdev-active="'+esc(d.Id)+'" data-to="'+(d.Active?'0':'1')+'">'+(d.Active?'Disable':'Enable')+'</button> ' +
+        '<button class="btn sm danger" data-exdev-del="'+esc(d.Id)+'">Delete</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('') : '<tr><td colspan="5" class="muted">No extruder computer set up yet.</td></tr>';
+
+  root.innerHTML =
+    '<p class="muted" style="margin-top:0">Each row is a computer reading the Baseline extrusion line. ' +
+      'On a Raspberry Pi, paste the key into <code>KEYS.txt</code> in the kit. On a laptop, it goes in <code>footage-agent.config.json</code>. ' +
+      'It can only send extruder readings &mdash; it is not a login, and it cannot change anything on the machine. ' +
+      'Only one of these computers should be sending at a time.</p>' +
+    '<table class="tbl"><thead><tr><th>Computer</th><th>Key</th><th>Last heard</th><th></th><th></th></tr></thead>' +
+    '<tbody>'+rows+'</tbody></table>' +
+    '<div class="row" style="margin-top:10px">' +
+      '<div class="fld" style="flex:1;min-width:180px"><label>Add another computer</label>' +
+        '<input id="exDevName" placeholder="e.g. Baseline Pi"></div>' +
+      '<button class="btn sm pri" id="exDevBtn" style="align-self:flex-end">Create</button>' +
+    '</div>';
+
+  bindExtruderDevices(root);
+}
+
+function loadExtruderDevices(){
+  return apiGet('extruderDevices').then(function(d){
+    STATE.extruderDevices = d;
+    renderExtruderDevices();
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    var r = E('exDevRoot');
+    if (r) r.innerHTML = '<p class="flag">'+esc(err.message)+'</p>';
+  });
+}
+
+function bindExtruderDevices(root){
+  var btn = E('exDevBtn');
+  if (btn) btn.addEventListener('click', function(){
+    btn.disabled = true; btn.textContent = 'Creating…';
+    apiPost('createExtruderDevice', {name: (E('exDevName')||{}).value || ''})
+      .then(function(){ toast('Created.'); return loadExtruderDevices(); })
+      .catch(function(err){ btn.disabled = false; btn.textContent = 'Create';
+                            if (!err.sessionExpired) toast(err.message, true); });
+  });
+
+  root.querySelectorAll('[data-exdev-name]').forEach(function(inp){
+    inp.addEventListener('blur', function(){
+      apiPost('updateExtruderDevice', {id: inp.getAttribute('data-exdev-name'), name: inp.value, active: null})
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-exdev-active]').forEach(function(b){
+    b.addEventListener('click', function(){
+      apiPost('updateExtruderDevice', {id: b.getAttribute('data-exdev-active'), name: null,
+                                      active: b.getAttribute('data-to') === '1'})
+        .then(function(){ return loadExtruderDevices(); })
+        .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
+    });
+  });
+
+  root.querySelectorAll('[data-exdev-del]').forEach(function(b){
+    b.addEventListener('click', function(){
+      if (!confirm('Delete this extruder computer? Its key stops working immediately and that computer goes quiet until it gets a new one.')) return;
+      apiPost('deleteExtruderDevice', {id: b.getAttribute('data-exdev-del')})
+        .then(function(){ toast('Deleted.'); return loadExtruderDevices(); })
         .catch(function(err){ if (!err.sessionExpired) toast(err.message, true); });
     });
   });
