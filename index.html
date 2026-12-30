@@ -1474,7 +1474,9 @@ var CARD_SHUT = readShutCards();
 /* The three long reference cards on the Setup tab start shut — they are the bulk of the
  * clutter and get read occasionally rather than continuously. Everything else starts open,
  * so nothing an operator depends on vanishes without them asking for it. */
-var CARD_SHUT_DEFAULT = {'setup-Baseline':1, 'setup-Braidline':1, 'setup-Coverline':1};
+var CARD_SHUT_DEFAULT = {'setup-Baseline':1, 'setup-Braidline':1, 'setup-Coverline':1,
+  // The Admin tab is a list of unrelated jobs, so it opens as a list of headings.
+  admScales:1, admComputers:1, admBraiders:1, admPhones:1, admQr:1, admLogins:1, admBackups:1, admPw:1};
 
 function cardIsShut(key){
   return CARD_SHUT[key] !== undefined ? !!CARD_SHUT[key] : !!CARD_SHUT_DEFAULT[key];
@@ -1493,6 +1495,15 @@ function card(key, title, bodyHtml, note){
     '<h2>'+title+(note ? '<span class="cnt">'+note+'</span>' : '')+'</h2>' +
     '<div class="cardbody"'+(shut ? ' style="display:none"' : '')+'>'+bodyHtml+'</div>' +
   '</section>';
+}
+
+/* Fills in a heading's note once its data has arrived. */
+function setCardNote(key, text){
+  var h = qs('section.card[data-card="'+key+'"]>h2');
+  if (!h) return;
+  var n = h.querySelector('.cnt');
+  if (!n){ n = document.createElement('span'); n.className = 'cnt'; h.appendChild(n); }
+  n.textContent = text;
 }
 
 function setCardOpenState(section, shut){
@@ -1514,9 +1525,7 @@ function bindCollapsibles(root){
     qsa('section.card.coll.shut').forEach(function(s){ setCardOpenState(s, false); });
     // Folds as well, or the escape hatch only reaches half of what is shut.
     qsa('.fold.shut').forEach(function(f){
-      f.classList.remove('shut');
-      var b = f.querySelector('.foldbody'); if (b) b.style.display = '';
-      setCardShut(f.dataset.fold, false);
+      setFoldShut(f, false);
     });
     refreshExpandAll();
   });
@@ -1559,14 +1568,17 @@ function rpFold(key, title, bodyHtml, note, defShut){
     '</div>';
 }
 
+function setFoldShut(f, shut){
+  f.classList.toggle('shut', shut);
+  var b = f.querySelector('.foldbody');
+  if (b) b.style.display = shut ? 'none' : '';
+  setCardShut(f.dataset.fold, shut);
+}
+
 function bindFolds(root){
   qsa('.fold>.foldh', root).forEach(function(h){
     h.addEventListener('click', function(){
-      var f = h.parentElement, shut = !f.classList.contains('shut');
-      f.classList.toggle('shut', shut);
-      var b = f.querySelector('.foldbody');
-      if (b) b.style.display = shut ? 'none' : '';
-      setCardShut(f.dataset.fold, shut);
+      setFoldShut(h.parentElement, !h.parentElement.classList.contains('shut'));
       refreshExpandAll();
     });
   });
@@ -2271,6 +2283,7 @@ function renderPhones(){
   var root = E('phonesRoot'), d = STATE.phones;
   if (!root || !d) return;
 
+  var blocked = d.phones.reduce(function(n, p){ return n + Number(p.blocked7d || 0); }, 0);
   var rows = d.phones.map(function(p){
     var state = !p.active ? '<span class="flag">Off</span>'
       : p.registeredAt ? '<span class="ok">Registered</span>'
@@ -2301,7 +2314,7 @@ function renderPhones(){
     (rows ? '<div style="overflow-x:auto"><table style="margin-top:12px"><thead><tr><th class="l">Operator</th><th>Status</th><th class="l">Device</th><th class="l">Last sign-in</th><th>Blocked, 7 days</th><th>&nbsp;</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
           : '<p class="muted">No phones registered yet.</p>') +
 
-    '<h3 style="margin-top:18px">Rules for operators</h3>' +
+    rpFold('admPhRules', 'Rules for operators',
     '<p style="margin:6px 0"><label><input type="checkbox" style="width:auto;margin-right:6px" id="phReq"'+(d.requirePhone?' checked':'')+'> Only registered phones can open a reel tag</label></p>' +
     '<p style="margin:6px 0"><label><input type="checkbox" style="width:auto;margin-right:6px" id="phNet"'+(d.enforceNetwork?' checked':'')+'> Only work on the plant network</label></p>' +
     '<div class="row">' +
@@ -2310,15 +2323,19 @@ function renderPhones(){
       '<button class="btn sm pri" id="phSave" style="align-self:flex-end">Save rules</button>' +
     '</div>' +
     '<p class="muted" style="font-size:10.5px">You are on <b>'+esc(d.myIp || 'an address the server cannot see')+'</b>. ' +
-      'Only press Add while connected to the plant Wi-Fi. Admin and Quality logins work from anywhere, so you can fix this from home if the plant&rsquo;s address changes.</p>' +
+      'Only press Add while connected to the plant Wi-Fi. Admin and Quality logins work from anywhere, so you can fix this from home if the plant&rsquo;s address changes.</p>',
+      'registered phones only: ' + (d.requirePhone ? 'on' : 'off') + ', plant network only: ' + (d.enforceNetwork ? 'on' : 'off'), true) +
 
-    '<h3 style="margin-top:18px">Activity</h3>' +
+    rpFold('admPhActivity', 'Activity',
     '<div class="row">' +
       '<div class="fld" style="min-width:180px"><label>Show</label><select id="phWho"><option value="">Everyone</option>' +
         d.phones.map(function(p){ return '<option value="'+attr(p.id)+'">'+esc(p.name)+'</option>'; }).join('') + '</select></div>' +
       '<label style="align-self:flex-end;padding-bottom:8px"><input type="checkbox" style="width:auto;margin-right:6px" id="phBlk"> Blocked attempts only</label>' +
-    '</div><div id="phLog"></div>';
+    '</div><div id="phLog"></div>', blocked ? blocked + ' blocked in 7 days' : 'none blocked in 7 days', true);
 
+  setCardNote('admPhones', plural(d.phones.length, 'phone'));
+  bindFolds(root);
+  refreshExpandAll();
   bindPhones(root, d);
   loadActivity();
 }
@@ -2347,7 +2364,7 @@ function bindPhones(root, d){
   });
   qsa('[data-ph-code]', root).forEach(function(b){ b.addEventListener('click', function(){ makeCode({id: b.dataset.phCode}).catch(fail); }); });
   qsa('[data-ph-act]', root).forEach(function(b){ b.addEventListener('click', function(){
-    E('phWho').value = b.dataset.phAct; loadActivity(); E('phLog').scrollIntoView({block: 'nearest'});
+    E('phWho').value = b.dataset.phAct; loadActivity(); setFoldShut(qs('[data-fold="admPhActivity"]'), false); refreshExpandAll(); E('phLog').scrollIntoView({block: 'nearest'});
   }); });
   qsa('[data-ph-on]', root).forEach(function(b){ b.addEventListener('click', function(){
     apiPost('phoneSetActive', {id: b.dataset.phOn, active: b.dataset.to === '1'}).then(loadPhones).catch(fail);
@@ -2491,47 +2508,37 @@ function renderAdmin(){
     '</tr>';
   }).join('');
 
-  root.innerHTML = '' +
+  root.innerHTML =
+  '<div class="row" style="margin-bottom:10px"><button class="btn sm" id="expandAllBtn" style="display:none"></button></div>' +
   /* The factory laptop authenticates with a device key, not a user login. That machine
    * sits unattended next to a USB port anyone can reach, so the worst a lifted key buys
    * is fake weights — it cannot read or write anything else in the tracker. Only the
    * hash is stored, so a lost key is reissued rather than recovered. */
-  '<section class="card">' +
-    '<h2>Floor scales</h2>' +
-    '<div id="scAdminRoot"><p class="muted">Loading&hellip;</p></div>' +
-  '</section>' +
+  card('admScales', 'Floor scales',
+    '<div id="scAdminRoot"><p class="muted">Loading&hellip;</p></div>') +
 
-  '<section class="card">' +
-    '<h2>Factory computers</h2>' +
-    '<div id="scDevRoot"><p class="muted">Loading&hellip;</p></div>' +
-  '</section>' +
+  card('admComputers', 'Factory computers',
+    '<div id="scDevRoot"><p class="muted">Loading&hellip;</p></div>') +
 
-  '<section class="card">' +
-    '<h2>Braider agents</h2>' +
-    '<div id="brDevRoot"><p class="muted">Loading&hellip;</p></div>' +
-  '</section>' +
+  card('admBraiders', 'Braider agents',
+    '<div id="brDevRoot"><p class="muted">Loading&hellip;</p></div>') +
 
-  '<section class="card">' +
-    '<h2>Operator phones</h2>' +
-    '<div id="phonesRoot"><p class="muted">Loading&hellip;</p></div>' +
-  '</section>' +
+  card('admPhones', 'Operator phones',
+    '<div id="phonesRoot"><p class="muted">Loading&hellip;</p></div>') +
 
-  '<section class="card">' +
-    '<h2>Operator QR key</h2>' +
+  card('admQr', 'Operator QR key',
     '<p class="muted" style="margin-top:0">Every reel tag you print carries this key, and scanning a tag is what signs an operator in. ' +
       'Rotating it immediately blocks every tag already out on the floor &mdash; you would have to reprint them &mdash; so only rotate if a tag has gone somewhere it shouldn&rsquo;t.</p>' +
     '<div class="keybox">'+esc(STATE.operatorKey || '(not set — run setup_seed() in the Supabase SQL editor)')+'</div>' +
     '<div class="row" style="margin-top:10px">' +
       '<button class="btn danger" id="rotateKeyBtn">Rotate key</button>' +
       '<span class="muted" style="font-size:10px">Reprint every active reel&rsquo;s tag afterward.</span>' +
-    '</div>' +
-  '</section>' +
+    '</div>') +
 
-  '<section class="card">' +
-    '<h2>Logins</h2>' +
+  card('admLogins', 'Logins',
     (accounts.length ? '<table><thead><tr><th class="l">Username</th><th class="l">Name</th><th>Role</th><th>Status</th><th>&nbsp;</th></tr></thead><tbody>'+rows+'</tbody></table>'
       : '<p class="muted">No logins yet.</p>') +
-    '<h3 style="margin-top:14px">Add a login</h3>' +
+    rpFold('admAddLogin', 'Add a login',
     '<p class="muted" style="margin-top:0;font-size:10.5px">An <b>Admin</b> login sees everything, same as yours. An <b>Operator</b> login is a fallback for someone whose tag won&rsquo;t scan &mdash; it can still only open one reel at a time.</p>' +
     '<div class="grid g4">' +
       '<div class="fld"><label>Username</label><input id="na_user" autocapitalize="none"></div>' +
@@ -2539,11 +2546,9 @@ function renderAdmin(){
       '<div class="fld"><label>Role</label><select id="na_role"><option>Admin</option><option>Operator</option><option>Quality</option></select></div>' +
       '<div class="fld"><label>Password (min 6)</label><input id="na_pass" type="text"></div>' +
     '</div>' +
-    '<div class="row" style="margin-top:10px"><button class="btn pri" id="addAcctBtn">Create login</button></div>' +
-  '</section>' +
+    '<div class="row" style="margin-top:10px"><button class="btn pri" id="addAcctBtn">Create login</button></div>', '', true), plural(accounts.length, 'login')) +
 
-  '<section class="card">' +
-    '<h2>Backups</h2>' +
+  card('admBackups', 'Backups',
     '<p class="muted" style="margin-top:0">Everything this app knows lives in one spreadsheet, and its layout is positional &mdash; a sorted tab or an inserted column breaks it. Backups run only when you press the button below — nothing is scheduled. A dated copy goes into a <b>'+esc((STATE.backup&&STATE.backup.folder)||'')+'</b> folder in your Drive, newest '+(STATE.backup&&STATE.backup.keep||30)+' retained. Worth doing before any deploy, and after a big job.</p>' +
     '<div class="kpis">' +
       '<div class="kpi"><b>Last backup</b><span style="font-size:13px">'+
@@ -2556,19 +2561,20 @@ function renderAdmin(){
           : '<span class="flag">no backup yet</span>')+'</span>' +
         '<i>nothing is automatic &mdash; it backs up when you press the button</i></div>' +
     '</div>' +
-    '<div class="row" style="margin-top:10px"><button class="btn" id="backupNowBtn">Back up now</button></div>' +
-  '</section>' +
+    '<div class="row" style="margin-top:10px"><button class="btn" id="backupNowBtn">Back up now</button></div>', 'last: ' + (STATE.backup && STATE.backup.lastBackupAt ? esc(fmtTime(STATE.backup.lastBackupAt)) : 'never')) +
 
-  '<section class="card">' +
-    '<h2>Your password</h2>' +
+  card('admPw', 'Your password',
     '<div class="grid g2">' +
       '<div class="fld"><label>Current password</label><input id="pw_old" type="password" autocomplete="current-password"></div>' +
       '<div class="fld"><label>New password (min 6)</label><input id="pw_new" type="password" autocomplete="new-password"></div>' +
     '</div>' +
-    '<div class="row" style="margin-top:10px"><button class="btn" id="changePwBtn">Change password</button></div>' +
-  '</section>';
+    '<div class="row" style="margin-top:10px"><button class="btn" id="changePwBtn">Change password</button></div>');
 
+  bindCollapsibles(root);
+  bindFolds(root);
   bindAdminControls(root);
+  // Redrawing the panel empties these; refill them from what is already loaded.
+  renderScaleAdmin(); renderScaleDevices(); renderBraiderDevices();
   loadPhones();
 }
 
@@ -3113,6 +3119,7 @@ function renderScaleDevices(){
   var devs = (STATE.scaleDevices && STATE.scaleDevices.devices) || null;
   if (!devs) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
 
+  setCardNote('admComputers', plural(devs.length, 'computer'));
   var rows = devs.length ? devs.map(function(d){
     var seen = d.LastSeen ? fmtTime(d.LastSeen) : '<span class="suspect">never</span>';
     var key = d.Key
@@ -3158,6 +3165,7 @@ function renderBraiderDevices(){
   var devs = (STATE.braiderDevices && STATE.braiderDevices.devices) || null;
   if (!devs) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
 
+  setCardNote('admBraiders', plural(devs.length, 'computer'));
   var rows = devs.length ? devs.map(function(d){
     var seen = d.LastSeen ? fmtTime(d.LastSeen) : '<span class="suspect">never</span>';
     var key = d.Key
@@ -3291,6 +3299,7 @@ function renderScaleAdmin(){
   if (!d) { root.innerHTML = '<p class="muted">Loading&hellip;</p>'; return; }
 
   var roles = d.roles || [], feeds = d.feeds || [];
+  setCardNote('admScales', feeds.filter(function(f){ return f.Lb !== null && f.Lb !== undefined && !f.Stale; }).length + ' of ' + plural(feeds.length, 'scale') + ' sending');
 
   var roleRows = roles.map(function(r){
     return '<tr>' +
