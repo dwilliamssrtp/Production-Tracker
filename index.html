@@ -4886,6 +4886,20 @@ function exhTimeTicks(from, to, width){
   return out;
 }
 
+/* Ticks inside a single run, which is hours rather than days. Returns the same
+   [Date, label] pairs as exhTimeTicks, so the drawing code below is shared. */
+function exhClockTicks(t0, t1, width){
+  var span = t1 - t0, most = Math.max(2, Math.floor(width / 70));
+  var steps = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
+  var s = steps.filter(function(x){ return span / x <= most; })[0] || 86400;
+  var out = [], v = Math.ceil(t0 / s) * s, d;
+  for (; v <= t1; v += s){
+    d = new Date(v * 1000);
+    out.push([d, d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})]);
+  }
+  return out;
+}
+
 function exhChart(card, c, d, since){
   var idx = c.s.map(function(s){ return d.cols ? d.cols.indexOf(s[0]) : -1; });
   var lo = Infinity, hi = -Infinity;
@@ -4902,7 +4916,9 @@ function exhChart(card, c, d, since){
 
   var W = Math.max(280, card.clientWidth - 30), H = 200, L = 46, R = 10, T = 8, B = 22;
   var yt = exhTicks(lo, hi, 4), y0 = yt[0], y1 = yt[yt.length-1];
-  var t0 = exhDay(d.from) / 1000, t1 = exhDay(d.to, 1) / 1000;
+  // A report draws one run, so it passes an exact window (epoch seconds). The history
+  // view passes dates and still gets whole days.
+  var t0 = d.t0 != null ? d.t0 : exhDay(d.from) / 1000, t1 = d.t1 != null ? d.t1 : exhDay(d.to, 1) / 1000;
   function X(t){ return L + (t - t0) / (t1 - t0) * (W - L - R); }
   function Y(v){ return T + (y1 - v) / (y1 - y0) * (H - T - B); }
 
@@ -4912,7 +4928,7 @@ function exhChart(card, c, d, since){
     svg += '<line x1="' + L + '" x2="' + (W-R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="var(--hair)"/>' +
       '<text x="' + (L-6) + '" y="' + (Y(v)+3.5) + '" text-anchor="end" font-size="10" fill="var(--mut)">' + exhNum(v, yt[1]-yt[0] < 1 ? 1 : 0) + '</text>';
   });
-  exhTimeTicks(d.from, d.to, W - L - R).forEach(function(k){
+  (d.t0 != null ? exhClockTicks(t0, t1, W - L - R) : exhTimeTicks(d.from, d.to, W - L - R)).forEach(function(k){
     var x = X(k[0] / 1000);
     if (x > W - R - 14) return;
     svg += '<text x="' + x + '" y="' + (H-6) + '" text-anchor="' + (x < L + 20 ? 'start' : 'middle') + '" font-size="10" fill="var(--mut)">' + esc(k[1]) + '</text>';
@@ -4920,6 +4936,7 @@ function exhChart(card, c, d, since){
   // A break in the line means nothing was recorded, rather than a value drawn through it.
   var gap = Math.max(d.step * 2.5, 300);
   for (var s = c.s.length - 1; s >= 0; s--){
+    if (idx[s] < 0) continue;            // no such column in this window
     var path = '', last = null;
     d.rows.forEach(function(r){
       var v = r[idx[s]+1];
@@ -4934,8 +4951,10 @@ function exhChart(card, c, d, since){
 
   function keyed(i){ return '<i class="exh-key" style="background:var(--exh' + (i+1) + ')"></i>' + esc(c.s[i][1]); }
   function range(which){ return c.s.map(function(_, i){
-    var v = d.range[idx[i]][which];
-    return v === null ? '<td class="muted">&mdash;</td>' : '<td>' + exhNum(v, c.dec) + '</td>';
+    // A column the API did not return has no range. Show a dash rather than throw,
+    // which would otherwise take the whole report down with it.
+    var r = (idx[i] >= 0 && d.range) ? d.range[idx[i]] : null, v = r ? r[which] : null;
+    return (v === null || v === undefined) ? '<td class="muted">&mdash;</td>' : '<td>' + exhNum(v, c.dec) + '</td>';
   }).join(''); }
   card.innerHTML = head + '<div style="position:relative">' + svg + '<div class="exh-tip" hidden></div></div>' +
     '<table class="tbl" style="margin-top:6px"><thead><tr><th></th>' + c.s.map(function(_, i){ return '<th>' + keyed(i) + '</th>'; }).join('') +
@@ -4949,8 +4968,8 @@ function exhChart(card, c, d, since){
     var r = pts[at], x = X(r[0]);
     line.setAttribute('x1', x); line.setAttribute('x2', x); line.setAttribute('visibility', 'visible');
     tip.innerHTML = '<div class="muted">' + esc(new Date(r[0]*1000).toLocaleString([], {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'})) + '</div>' +
-      c.s.map(function(_, k){ var v = r[idx[k]+1];
-        return '<div>' + '<b>' + (v === null ? '&mdash;' : exhNum(v, c.dec)) + '</b> ' + keyed(k) + '</div>'; }).join('');
+      c.s.map(function(_, k){ var v = idx[k] >= 0 ? r[idx[k]+1] : null;
+        return '<div>' + '<b>' + (v === null || v === undefined ? '&mdash;' : exhNum(v, c.dec)) + '</b> ' + keyed(k) + '</div>'; }).join('');
     tip.hidden = false;
     tip.style.left = (x > W / 2 ? x - tip.offsetWidth - 10 : x + 10) + 'px';
   }
@@ -5750,7 +5769,8 @@ function setupReferenceHtml(wo, keyPrefix){
       '<div class="kpi"><b>Project length</b><span>'+fmtTol(wo.ProjectLength)+'</span><i>ft total, across all reels</i></div>' +
     '</div>') +
   ['Baseline','Braidline','Coverline'].map(function(s){
-    return card(k+'-'+s, s+' reference', referenceTargetsHtml(wo, s), hint);
+    return card(k+'-'+s, s+' reference',
+      (k !== 'setup' && s === 'Baseline' ? rpRecipeVsActualHtml(wo) : '') + referenceTargetsHtml(wo, s), hint);
   }).join('');
 }
 
@@ -8645,6 +8665,131 @@ function rpExtruderTableHtml(data){
     plc ? '' : 'final barrel temps only', false);
 }
 
+/* ---- How the run changed, chart by chart -------------------------------
+ * The history view draws whole days; a report draws one reel, so this hands
+ * exhChart the exact window the line was running (d.t0/d.t1, epoch seconds).
+ * One chart per measure and never one chart with two scales: temperature,
+ * screw speed and line speed share a time axis but nothing else. */
+var RP_RUN_CHARTS = [
+  {title: '3.5 in barrel', unit: '\u00b0F', dec: 0, span: 20,
+   s: [['t35_bl1','Zone 1'],['t35_bl2','Zone 2'],['t35_bl3','Zone 3'],['t35_bl4','Zone 4'],['t35_bl5','Zone 5']]},
+  {title: '2.0 in barrel', unit: '\u00b0F', dec: 0, span: 20,
+   s: [['t20_bl1','Zone 1'],['t20_bl2','Zone 2'],['t20_bl3','Zone 3']]},
+  {title: '1.25 in barrel', unit: '\u00b0F', dec: 0, span: 20,
+   s: [['t125_bl1','Zone 1'],['t125_bl2','Zone 2'],['t125_bl3','Zone 3']]},
+  {title: 'Screw speed', unit: 'RPM', dec: 1, zero: true, span: 5,
+   s: [['ext35_rpm','3.5 in'],['ext20_rpm','2.0 in'],['ext125_rpm','1.25 in']]},
+  {title: 'Line speed', unit: 'ft/min', dec: 1, zero: true, span: 5,
+   s: [['speed_fpm','Puller']]}
+];
+
+function rpRunChartsHtml(data){
+  var d = STATE.rpExtruder;
+  if (!d || d.error || d.Basis !== 'plc' || d.reel !== data.pipe.PipeCode) return '';
+  if (!d.FirstRun || !d.LastRun) return '';
+  return rpFold('rpBlTrend', 'How the run changed',
+    '<div id="rpRunCharts"><p class="muted" style="margin:0">Loading charts&hellip;</p></div>',
+    'temperature, screw speed, line speed', false);
+}
+
+/* Draws from whatever has been fetched. Called again when the fold is opened,
+ * because a chart measured while its container is hidden comes out 280px wide. */
+function rpDrawRunCharts(){
+  var host = E('rpRunCharts'), h = STATE.rpRunHist;
+  if (!host || !h || h.reel !== STATE.rpPipe) return;
+  if (!host.offsetParent) return;                 // still folded away
+  host.innerHTML = '';
+  RP_RUN_CHARTS.forEach(function(c){
+    // Draw whatever the window holds, hot or cold. A barrel sitting at ambient is
+    // still worth seeing: it is how a cold start is told apart from a gap in logging.
+    var used = c.s.some(function(s){
+      var k = h.cols ? h.cols.indexOf(s[0]) : -1;
+      return k >= 0 && h.range && h.range[k] && h.range[k][1] !== null;
+    });
+    if (!used) return;
+    var card = document.createElement('div');
+    card.className = 'card';
+    host.appendChild(card);
+    exhChart(card, c, h, '');
+  });
+  if (!host.children.length) host.innerHTML = '<p class="muted" style="margin:0">Nothing was recorded during this run.</p>';
+}
+
+function rpLoadRunCharts(data){
+  var host = E('rpRunCharts');
+  if (!host) return;
+  var d = STATE.rpExtruder, pipe = data.pipe, pipeCode = pipe.PipeCode;
+  // The report repaints as readings are logged; fetch the run once, then redraw.
+  if (STATE.rpRunHist && STATE.rpRunHist.reel === pipeCode){ rpDrawRunCharts(); return; }
+  // The whole time Baseline had this reel, not only the minutes the puller moved:
+  // a stop shows as speed falling to zero, and warm-up shows in the barrels. On a
+  // short test run the moving window can be under a minute, which charts as a dot.
+  var from = pipe.BL_StartedAt || d.FirstRun;
+  var to = (pipe.BL_Status === 'Complete' ? d.LastRun : new Date().toISOString()) || d.LastRun;
+  var t0 = Date.parse(from) / 1000, t1 = Date.parse(to) / 1000;
+  if (!(t1 > t0)){ host.innerHTML = '<p class="muted" style="margin:0">This run is too short to chart.</p>'; return; }
+  // About 90 points whatever the reel ran for. The PLC logs every few seconds, so
+  // there is nothing finer than 5 worth asking for.
+  var step = Math.max(5, Math.round((t1 - t0) / 90 / 5) * 5);
+  apiGet('extruderHistory', {from: from, to: to, step: step}).then(function(h){
+    if (STATE.rpPipe !== pipeCode) return;        // moved to another reel while loading
+    h.t0 = t0; h.t1 = t1; h.step = step; h.reel = pipeCode;
+    STATE.rpRunHist = h;
+    var el = E('rpRunCharts');
+    if (!el) return;
+    if (!h.rows || !h.rows.length){ el.innerHTML = '<p class="muted" style="margin:0">No readings fall inside this run.</p>'; return; }
+    rpDrawRunCharts();
+  }).catch(function(err){
+    var el = E('rpRunCharts');
+    if (el && !(err && err.sessionExpired)) el.innerHTML = '<p class="muted" style="margin:0">Charts unavailable &mdash; ' + esc(err.message) + '</p>';
+  });
+}
+
+/* Recipe beside what the line actually held, inside the Baseline reference card.
+ * The extruder fold further down carries low/high/final; this answers the one
+ * question you ask while reading a recipe - did it run at what we asked for?
+ * Averages are time-weighted over the running window, from api_extruder_run. */
+function rpRecipeVsActualHtml(wo){
+  var d = STATE.rpExtruder;
+  if (!d || d.error || d.Basis !== 'plc') return '';
+  var V = d.Values || {}, rows = '';
+  function row(label, refKey, key, dp, unit){
+    var v = V[key];
+    if (!v || v[0] === null || v[0] === undefined) return '';
+    var t = refKey ? wo[refKey] : '';
+    var hasRef = t !== undefined && t !== null && t !== '' && isFinite(Number(t));
+    var diff = hasRef ? Number(v[0]) - Number(t) : null;
+    return '<tr><th style="text-align:left;white-space:nowrap;font-weight:400">' + label +
+        ' <span class="muted">' + unit + '</span></th>' +
+      '<td>' + (hasRef ? esc(String(t)) : '<span class="muted">&mdash;</span>') + '</td>' +
+      '<td><b>' + fmtNum(v[0], dp) + '</b></td>' +
+      '<td>' + (diff === null ? '<span class="muted">&mdash;</span>'
+                : (diff > 0 ? '+' : '') + fmtNum(diff, dp)) + '</td></tr>';
+  }
+  rows += row('Line speed', 'BL_LineSpeed', 'speed_fpm', 1, 'ft/min');
+  (RP_RUN_EXTRUDERS()).forEach(function(x){
+    var part = x.zones.map(function(z, i){ return row('Zone ' + (i+1), x.zoneRef + (i+1), z, 0, '&deg;F'); }).join('') +
+      row('Screw speed', x.rpmRef, x.rpm, 1, 'RPM');
+    if (!part.replace(/\s/g, '')) return;
+    rows += '<tr><th colspan="4" style="text-align:left;color:var(--accent)">' + x.size + ' in &middot; ' + x.role + '</th></tr>' + part;
+  });
+  if (!rows) return '';
+  return '<div class="fld" style="margin-top:4px"><label>Recipe vs actual (average while running)</label></div>' +
+    '<table class="tbl"><thead><tr><th></th><th>Recipe</th><th>Average</th><th>Difference</th></tr></thead>' +
+    '<tbody>' + rows + '</tbody></table>' +
+    '<p class="muted" style="font-size:10.5px;margin:4px 0 12px">Counts only time with the puller moving' +
+      (d.FirstRun ? ', ' + esc(fmtStamp(d.FirstRun)) + ' to ' + esc(fmtStamp(d.LastRun)) : '') + '.</p>';
+}
+
+/* The extruders that were actually part of this pipe - same test the extruder
+ * table uses, so the two never disagree about which barrels were cold. */
+function RP_RUN_EXTRUDERS(){
+  var V = (STATE.rpExtruder || {}).Values || {};
+  return RP_EXTRUDERS.filter(function(x){
+    return x.zones.some(function(z){ return V[z] && V[z][2] > 150; }) || (V[x.rpm] && V[x.rpm][2] > 0);
+  });
+}
+
 function rpSectionSummaryHtml(data, sec){
   var wo = data.workOrder, pipe = data.pipe;
   var prefix = sec==='Baseline'?'BL':sec==='Braidline'?'BR':'CV';
@@ -9371,6 +9516,7 @@ function rpSectionDetailHtml(data, sec){
     // in Run summary, which compares all three sections.
     (sec === 'Braidline' ? rpBraiderStopsBlockHtml() : '') +
     (sec === 'Baseline' ? rpExtruderTableHtml(data) : '') +
+    (sec === 'Baseline' ? rpRunChartsHtml(data) : '') +
     rpFold(k+'Rdg', 'All readings', rpReadingsTableHtml(data.readings, sec, wo),
            plural(nAll, 'reading') + ' logged', true) +
     (sec !== 'Braidline'
@@ -9450,6 +9596,10 @@ function renderReport(){
     openTagFor(pipe.PipeCode, {view: 'reports', label: 'Back to report'});
   });
   E('rpPrintBtn').addEventListener('click', printReport);
+
+  rpLoadRunCharts(data);
+  var rpTrend = root.querySelector('[data-fold="rpBlTrend"] .foldh');
+  if (rpTrend) rpTrend.addEventListener('click', function(){ setTimeout(rpDrawRunCharts, 0); });
 
   qsa('[data-markweight]', root).forEach(function(b){
     b.addEventListener('click', function(){
