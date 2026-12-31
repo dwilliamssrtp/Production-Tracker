@@ -817,6 +817,10 @@ function supaRoute(action, a){
       p_customer: a.customer || '', p_product_code: a.productCode || '',
       p_pipe_size: a.pipeSize || '', p_email_to: a.emailTo || '',
       p_project_length: supaNum(a.projectLength), p_spec: supaSpec(a)}];
+    case 'listBuildSources': return ['api_list_build_sources', {p_token: t}];
+    case 'linkWorkOrderSource': return ['api_link_work_order_source', {
+      p_token: t, p_code: a.code, p_design_id: a.designId || null, p_mds_id: a.mdsId || null,
+      p_stamp: a.stamp || '', p_targets: a.targets || {}}];
     case 'updateWorkOrder': return ['api_update_work_order', {
       p_token: t, p_code: a.code,
       p_customer: a.customer, p_product_code: a.productCode,
@@ -3650,6 +3654,7 @@ function viewController(isNew){
   // Before the reference sections, because pulling a saved recipe is the first thing you
   // want to do on a repeat job — not something to discover after typing it all again.
   recipeBarHtml() +
+  designBarHtml(wo) +
 
   '<section class="card"><h2>Baseline — reference targets</h2>' +
     '<div class="grid g4">' +
@@ -3887,6 +3892,8 @@ function bindRecipeBar(){
     if (!confirm('Load "' + r.name + '" into this form?\n\nIt overwrites the Baseline, Braidline and Coverline reference fields. The work order code, customer and project length are untouched.')) return;
     var res = applyRecipeToForm(r.spec || {});
     toast('Loaded ' + r.name + ' — ' + res.applied + ' fields');
+    // The recipe just overwrote targets the comparison was drawn from.
+    if (DSRC.src) dsRender();
     if (res.missing.length){
       info('<span class="flag">&#9888; ' + res.missing.length + ' field' +
         (res.missing.length===1?'':'s') + ' in this recipe no longer exist on the form and were skipped: ' +
@@ -3937,16 +3944,352 @@ function bindRecipeBar(){
   refresh('');
 }
 
+/* ===================== DESIGN / MDS LINK =====================
+ *
+ * The Pricing Tool shares this database, so a work order can be filled from the design or
+ * the MDS it is being built to, and remember which one that was.
+ *
+ * The MDS is offered ahead of the design because it is the controlled document and because
+ * hand edits live only there: the LP1025 and LP1050 sheets were changed to KN 15-2 longs
+ * while their designs still say KN 15-3. Filling from the design alone would have put the
+ * wrong yarn on the floor.
+ *
+ * Nothing is overwritten quietly. Blank fields arrive ticked; a field that already holds
+ * something different is shown side by side and left unticked.
+ */
+
+/* An MDS carries its own frozen dimensions. A bare design is only inputs, so it is run
+ * through the Pricing Tool's own engine rather than a second copy of the formulas here. */
+var DESIGN_ENGINE_URL = 'https://dwilliamssrtp.github.io/srtp-pricing-tool/app/engine.js';
+
+// Tolerances the MDS prints in its column headings; they are not stored with the design.
+var MDS_TOL = {pitch: '0.04', coverOD: '0.01'};
+
+// src: the source in hand. rows: its targets. armed: applied, to be linked on save.
+var DSRC = {list: null, src: null, rows: [], info: null, armed: false, unlink: false};
+
+function escAttr(s){ return esc(s).replace(/"/g, '&quot;'); }
+
+function dsNum(v, dp){
+  if (v === '' || v === null || v === undefined) return '';
+  var n = Number(v);
+  return isFinite(n) ? String(Number(n.toFixed(dp === undefined ? 4 : dp))) : '';
+}
+
+/* "KN 15-1 (4 EndsUp - Xbraids)" -> {code: 'KN 15-1', ends: '4'} */
+function dsYarn(name){
+  var s = String(name || '').trim();
+  var m = /^(.*?)\s*\(\s*(\d+)\s*ends?\s*up/i.exec(s);
+  return m ? {code: m[1].trim(), ends: m[2]} : {code: s, ends: ''};
+}
+
+/* Two yarn callouts agree if the code matches and neither contradicts the other's ends. */
+function dsSame(a, b, kind){
+  a = String(a === undefined || a === null ? '' : a).trim();
+  b = String(b).trim();
+  if (kind === 'yarn'){
+    var x = dsYarn(a), y = dsYarn(b);
+    return x.code.toLowerCase() === y.code.toLowerCase() && (!x.ends || !y.ends || x.ends === y.ends);
+  }
+  if (kind === 'size'){ a = a.replace(/["”″\s]|in$/g, ''); b = b.replace(/["”″\s]|in$/g, ''); }
+  if (a !== '' && b !== '' && isFinite(a) && isFinite(b)) return Math.abs(Number(a) - Number(b)) < 0.00005;
+  return a.toLowerCase().replace(/\s+/g, ' ') === b.toLowerCase().replace(/\s+/g, ' ');
+}
+
+/* The targets one source calls for. s: solved dimensions; ov: the MDS's hand edits, keyed
+ * by the sheet's own row and column ("1.t.wall"); isMds: whether lengths can be trusted. */
+function dsTargets(s, inp, ov, isMds, client){
+  var rows = [], notes = [];
+  function add(group, field, label, value, opt){
+    opt = opt || {};
+    if (value === '' || value === null || value === undefined) return;
+    rows.push({group: group, field: field, label: label, value: String(value),
+               kind: opt.kind || '', edited: !!opt.edited, hold: opt.hold || ''});
+  }
+  // A dimension: the hand edit wins, but only if it is a plain number. "42/30" is not.
+  function dim(group, field, label, key, computed, dp){
+    if (ov[key] !== undefined){
+      var t = String(ov[key]).replace(/["”″]/g, '').trim();
+      if (/^\d*\.?\d+$/.test(t)){ add(group, field, label, dsNum(t, dp), {edited: true}); return; }
+      if (t !== ''){ notes.push(label + ' was hand-edited on the MDS to “' + ov[key] + '” — enter it yourself.'); return; }
+    }
+    add(group, field, label, dsNum(computed, dp));
+  }
+  function name(key, computed){ return ov[key] !== undefined && String(ov[key]).trim() !== '' ? String(ov[key]).trim() : (computed || ''); }
+
+  // Catalogue entries carry a stand-in where a customer would be.
+  if (client && !/^(standard|test|one off)$/i.test(client.trim())) add('Job', 'customer', 'Customer', client);
+  add('Job', 'productCode', 'Product code', ov.prod || inp.cghCode || s.productName, {edited: !!ov.prod && ov.prod !== inp.cghCode});
+  add('Job', 'pipeSize', 'Pipe size', s.sizeKey, {kind: 'size'});
+  var ordered = s.lengthFt, m = /^\s*([\d,]+(?:\.\d+)?)\s*(?:ft|feet)/i.exec(ov['kv.len'] || '');
+  if (m) ordered = m[1].replace(/,/g, '');
+  // A design's order length is often a 1 or 1,000 ft stand-in left over from pricing it.
+  var guess = isMds ? '' : 'design length may be a stand-in';
+  add('Job', 'projectLength', 'Project length (ft)', dsNum(ordered, 0), {edited: !!m, hold: guess});
+
+  dim('Baseline', 'blTargetOD', 'Target OD', '1.t.od', s.baseOD);
+  dim('Baseline', 'blTargetWall', 'Target wall (all layers)', '1.t.wall', s.specWT);
+  dim('Baseline', 'blTargetID', 'Target ID', '1.t.id', s.linerID);
+  var liner = name('1.1.name', s.linerLabel || s.liner), bond = name('1.2.name', s.bondLabel || s.bond),
+      backer = name('1.3.name', s.backerLabel || s.backer);
+  add('Baseline', 'blBackerMaterial', 'Backer material', backer, {edited: ov['1.3.name'] !== undefined});
+  // One material through all three layers is a solid wall: a single extruder, so naming the
+  // bond and liner extruders as well would tell the floor to start two it does not need.
+  if (!(dsSame(liner, backer) && dsSame(bond, backer))){
+    add('Baseline', 'blBondMaterial', 'Bonding material', bond, {edited: ov['1.2.name'] !== undefined});
+    add('Baseline', 'blLinerMaterial', 'Inner liner material', liner, {edited: ov['1.1.name'] !== undefined});
+    dim('Baseline', 'blLinerThickness', 'Liner thickness', '1.1.wall', s.skinThk);
+  }
+
+  var longs = name('2.1.name', s.longsName), xb = name('2.2.name', s.xbraid);
+  var ly = dsYarn(longs), xy = dsYarn(xb), passes = Number(s.passes) || 1;
+  add('Braidline', 'brLongsMaterial', 'Longs material', ly.ends ? ly.code + ' (' + ly.ends + ' Ends Up)' : longs,
+      {kind: 'yarn', edited: ov['2.1.name'] !== undefined});
+  dim('Braidline', 'brLongsEndsUp', 'Longs quantity', '2.1.n', s.longsQty, 0);
+  add('Braidline', 'brXbraidMaterial', 'Cross braid material', xy.code, {kind: 'yarn', edited: ov['2.2.name'] !== undefined});
+  add('Braidline', 'brXbraidEndsUp', 'Cross braid ends up', xy.ends);
+  dim('Braidline', 'brTargetOD', 'Target OD' + (passes > 1 ? ' (after pass ' + passes + ')' : ''), '2.' + (passes + 1) + '.od', s.jacketID);
+  dim('Braidline', 'brTargetPitch', 'Target pitch' + (passes > 1 ? ' (pass 1)' : ''), '2.2.pitch', s.pitch);
+  add('Braidline', 'brPitchTol', 'Pitch tolerance ±', MDS_TOL.pitch);
+  if (passes > 1){
+    var t = passes + ' braid passes. Pass 1: pitch ' + (ov['2.2.pitch'] || dsNum(s.pitch)) + ' in, OD ' + (ov['2.2.od'] || dsNum(s.A57)) + ' in';
+    t += '. Pass 2: pitch ' + (ov['2.3.pitch'] || dsNum(s.pitch2)) + ' in, OD ' + (ov['2.3.od'] || dsNum(s.A58)) + ' in';
+    if (passes > 2) t += '. Pass 3: pitch ' + (ov['2.4.pitch'] || dsNum(s.pitch3)) + ' in, OD ' + (ov['2.4.od'] || dsNum(s.A59)) + ' in';
+    add('Braidline', 'brNotes', 'Notes', t + '.');
+  }
+  if (s.is24T) notes.push('This design has a 24-Tensile layer, which the work order has no field for.');
+
+  dim('Coverline', 'cvTargetOD', 'Target OD', '3.1.od', s.jacketOD);
+  add('Coverline', 'cvODTol', 'OD tolerance ±', MDS_TOL.coverOD);
+  dim('Coverline', 'cvTargetWall', 'Target wall', '3.1.wall', s.jacketThk);
+  dim('Coverline', 'cvTargetID', 'Target ID', '1.t.id', s.linerID);
+  var jk = name('3.1.name', s.jacketLabel || s.jacket), col = name('3.2.name', s.colorLabel || s.colorMB);
+  if (jk) add('Coverline', 'cvNotes', 'Notes', 'Cover: ' + jk + (col ? ' + ' + (inp.colorPct ? dsNum(inp.colorPct * 100, 2) + '% ' : '') + col : ''));
+
+  // Once the reel plan has been typed over, the frozen per-reel lengths are not what is
+  // being run (often a mix of reel lengths), so the plan is shown and not converted.
+  var plan = ['4.1.per', '4.2.name', '4.2.per', '4.3.name', '4.3.per'].filter(function(k){
+    return ov[k] !== undefined && /[a-z0-9]/i.test(ov[k]); });
+  if (plan.length){
+    notes.push('Reel plan was hand-edited on the MDS, so length per reel is left to you: ' +
+      plan.map(function(k){ return '“' + ov[k] + '”'; }).join(' · '));
+  } else {
+    add('Baseline',  'blTargetLength', 'Length per reel (ft)', dsNum(s.lenBase, 0),     {hold: guess});
+    add('Braidline', 'brTargetLength', 'Length per reel (ft)', dsNum(s.lenBraid, 0),    {hold: guess});
+    add('Coverline', 'cvTargetLength', 'Length per reel (ft)', dsNum(s.lenFinished, 0), {hold: guess});
+  }
+  // Lengths are worked out last but belong with their own section.
+  var order = ['Job', 'Baseline', 'Braidline', 'Coverline'];
+  rows.sort(function(a, b){ return order.indexOf(a.group) - order.indexOf(b.group); });
+  return {rows: rows, notes: notes};
+}
+
+/* Resolve a source from the list to its targets. */
+function dsResolve(src){
+  if (src.kind === 'mds'){
+    var b = src.rec.build || {};
+    if (!b.solved || !b.solved.sizeKey) return Promise.reject(new Error('That MDS has no saved dimensions'));
+    return Promise.resolve(dsTargets(b.solved, b.inputs || {}, b.overrides || {}, true, src.rec.client || src.client));
+  }
+  return import(DESIGN_ENGINE_URL).then(function(eng){
+    var inp = src.rec.inputs || {}, s = eng.solve(Object.assign({}, inp));
+    var out = dsTargets(s, inp, {}, false, src.rec.client);
+    // Every price is missing on purpose here, so those warnings mean nothing. A wall that
+    // lands exactly on the 0.070 minimum arrives as 0.06999… and is not a real fault either.
+    (s.warnings || []).forEach(function(w){
+      if (/^No price/.test(w) || (/^Jacket wall/.test(w) && s.jacketThk > 0.07 - 1e-6)) return;
+      out.notes.push('Pricing Tool: ' + w);
+    });
+    return out;
+  }, function(){ throw new Error('Could not load the Pricing Tool’s calculator. Check the connection, or pick an MDS instead.'); });
+}
+
+function dsLinkLine(link){
+  if (!link) return '';
+  var what = '<b>' + esc(link.Name) + '</b>' + (link.Kind === 'mds' ? ' &middot; MDS rev ' + esc(link.Revision) : ' &middot; design, no MDS');
+  var state = {
+    changed:    '<span class="flag">&#9888; It has been edited since. Compare again to see what moved.</span>',
+    superseded: '<span class="flag">&#9888; A newer MDS has been saved for this design.</span>',
+    deleted:    '<span class="flag">&#9888; It has since been deleted from the Pricing Tool.</span>'
+  }[link.State] || 'Unchanged since.';
+  return what + ' &middot; linked by ' + esc(link.LinkedBy) + ' ' + esc(fmtRel(link.LinkedAt)) + '. ' + state;
+}
+
+function designBarHtml(wo){
+  if (!isSupabaseBackend()) return '';
+  var link = wo && wo.DesignLink;
+  return '<section class="card no-print" id="designBar">' +
+    '<h2>Pricing Tool design</h2>' +
+    (link ? '<p id="dsLinked" style="margin-top:0">' + dsLinkLine(link) +
+      ' <button class="btn sm" id="dsUnlink">Unlink</button></p>' : '') +
+    '<p class="muted" style="margin-top:0">Fill the targets from the MDS or design this job is built to. ' +
+      'Temperatures, RPM and tooling are not in a design &mdash; load those from a saved recipe first, then compare here.</p>' +
+    '<div class="row">' +
+      '<div class="fld" style="flex:1;min-width:200px"><label>MDS or design</label>' +
+        '<select id="dsPick"><option value="">Loading&hellip;</option></select></div>' +
+      '<button class="btn sm pri" id="dsCompare" style="align-self:flex-end">Compare with this form</button>' +
+    '</div>' +
+    '<div id="dsOut"></div>' +
+  '</section>';
+}
+
+function dsSelected(){
+  var v = (E('dsPick') || {}).value || '', L = DSRC.list;
+  if (!v || !L) return null;
+  var kind = v.split(':')[0], id = v.slice(kind.length + 1);
+  var rec = (kind === 'mds' ? L.mds : L.designs).filter(function(r){ return r.id === id; })[0];
+  if (!rec) return null;
+  var d = kind === 'mds' ? L.designs.filter(function(x){ return x.id === rec.designId; })[0] : rec;
+  return {kind: kind, rec: rec, client: d ? d.client : '',
+          title: (d ? d.name : rec.title) + (kind === 'mds' ? ' — MDS rev ' + rec.revision : '')};
+}
+
+function dsFillPicker(link){
+  var L = DSRC.list, groups = [], used = {};
+  function mdsOpt(m){
+    used[m.id] = 1;
+    return '<option value="mds:' + escAttr(m.id) + '"' + (link && link.MdsId === m.id ? ' selected' : '') + '>' +
+      esc((m.title || 'MDS') + ' — MDS rev ' + m.revision + (m.docNumber ? ' (' + m.docNumber + ')' : '') +
+      ', saved ' + new Date(m.updatedAt).toLocaleDateString()) + '</option>';
+  }
+  L.designs.forEach(function(d){
+    var mds = L.mds.filter(function(m){ return m.designId === d.id; });   // newest first
+    groups.push({has: mds.length, html: '<optgroup label="' + escAttr(d.name + (d.client ? ' · ' + d.client : '')) + '">' +
+      mds.map(mdsOpt).join('') +
+      '<option value="design:' + escAttr(d.id) + '"' + (link && !link.MdsId && link.DesignId === d.id ? ' selected' : '') + '>' +
+        esc(d.name) + (mds.length ? ' — design only, ignores MDS edits' : ' — design, no MDS yet') + '</option></optgroup>'});
+  });
+  var loose = L.mds.filter(function(m){ return !used[m.id]; });
+  if (loose.length) groups.push({has: 1, html: '<optgroup label="MDS with no saved design">' + loose.map(mdsOpt).join('') + '</optgroup>'});
+  groups.sort(function(a, b){ return (b.has ? 1 : 0) - (a.has ? 1 : 0); });
+  E('dsPick').innerHTML = '<option value="">— pick an MDS or design —</option>' + groups.map(function(g){ return g.html; }).join('');
+}
+
+function dsFormVal(row){ var el = E('f_' + row.field); return el ? el.value : undefined; }
+
+function dsRender(){
+  var out = E('dsOut'), src = DSRC.src;
+  if (!out) return;
+  if (!src){ out.innerHTML = ''; return; }
+  var rows = DSRC.rows.filter(function(r){ return dsFormVal(r) !== undefined; });
+  var same = [], open = [];
+  rows.forEach(function(r){ (dsSame(dsFormVal(r), r.value, r.kind) ? same : open).push(r); });
+  var last = '';
+  var body = open.map(function(r){
+    var now = String(dsFormVal(r)).trim(), blank = now === '';
+    var head = r.group !== last ? '<tr><td colspan="4"><b>' + esc(r.group) + '</b></td></tr>' : '';
+    last = r.group;
+    return head + '<tr><td><input type="checkbox" data-ds="' + escAttr(r.field) + '" aria-label="Use ' + escAttr(r.group + ' ' + r.label) + '"' +
+        (blank && !r.hold ? ' checked' : '') + '></td>' +
+      '<td>' + esc(r.label) + '</td>' +
+      '<td>' + (blank ? '<span class="muted">blank</span>' : esc(now)) + '</td>' +
+      '<td><b>' + esc(r.value) + '</b>' + (r.edited ? ' <span class="muted">MDS edit</span>' : '') +
+        (r.hold ? ' <span class="muted">' + esc(r.hold) + '</span>' : '') + '</td></tr>';
+  }).join('');
+  var differ = open.filter(function(r){ return String(dsFormVal(r)).trim() !== ''; }).length;
+
+  out.innerHTML =
+    '<p style="margin:10px 0 6px"><b>' + esc(src.title) + '</b> &middot; ' + same.length + ' already match' +
+      (open.length - differ ? ' &middot; ' + (open.length - differ) + ' blank on the form' : '') +
+      (differ ? ' &middot; <span class="flag">' + differ + ' differ</span>' : '') + '</p>' +
+    DSRC.info.map(function(n){ return '<p class="flag" style="margin:4px 0">&#9888; ' + esc(n) + '</p>'; }).join('') +
+    (open.length
+      ? '<div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Use</th><th>Field</th><th>On the form</th><th>' +
+          (src.kind === 'mds' ? 'MDS' : 'Design') + '</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+        (differ ? '<p class="muted" style="margin:6px 0">Fields that differ are left unticked. Tick one to replace what is on the form.</p>' : '')
+      : '') +
+    '<div class="row" style="margin-top:8px"><button class="btn sm pri" id="dsApply">' +
+      (open.length ? 'Fill ticked fields and link' : 'Link to this work order') + '</button>' +
+      (DSRC.armed ? '<span class="muted" style="align-self:center">Will be linked when you save.</span>' : '') + '</div>';
+
+  E('dsApply').addEventListener('click', function(){
+    var n = 0;
+    out.querySelectorAll('[data-ds]').forEach(function(cb){
+      if (!cb.checked) return;
+      var r = DSRC.rows.filter(function(x){ return x.field === cb.getAttribute('data-ds'); })[0];
+      E('f_' + r.field).value = r.value;
+      n++;
+    });
+    DSRC.armed = true; DSRC.unlink = false;
+    toast((n ? 'Filled ' + n + ' field' + (n === 1 ? '' : 's') + '. ' : '') + 'Save the work order to keep it.');
+    dsRender();
+  });
+}
+
+function bindDesignBar(wo){
+  DSRC = {list: null, src: null, rows: [], info: [], armed: false, unlink: false};
+  if (!E('designBar')) return;
+  var link = wo && wo.DesignLink;
+
+  apiGet('listBuildSources', {}).then(function(d){
+    if (!E('dsPick')) return;             // left the form while it loaded
+    DSRC.list = {designs: d.designs || [], mds: d.mds || []};
+    dsFillPicker(link);
+  }).catch(function(err){
+    if (err && err.sessionExpired) return;
+    if (E('dsPick')) E('dsPick').innerHTML = '<option value="">could not load</option>';
+    if (E('dsOut')) E('dsOut').innerHTML = '<p class="flag">' + esc(err.message) + '</p>';
+  });
+
+  // A different pick makes the comparison on screen, and any link waiting on it, wrong.
+  E('dsPick').addEventListener('change', function(){ DSRC.src = null; DSRC.armed = false; dsRender(); });
+
+  E('dsCompare').addEventListener('click', function(){
+    var src = dsSelected();
+    if (!src){ toast('Pick an MDS or design first', true); return; }
+    E('dsCompare').disabled = true;
+    dsResolve(src).then(function(res){
+      var now = dsSelected();
+      if (!now || now.rec !== src.rec) return;
+      DSRC.src = src; DSRC.rows = res.rows; DSRC.info = res.notes; DSRC.armed = false;
+      dsRender();
+    }).catch(function(err){ toast(err.message, true); })
+      .then(function(){ if (E('dsCompare')) E('dsCompare').disabled = false; });
+  });
+
+  if (E('dsUnlink')) E('dsUnlink').addEventListener('click', function(){
+    DSRC.unlink = true; DSRC.armed = false;
+    E('dsLinked').innerHTML = 'The link will be removed when you save. The targets stay as they are.';
+    dsRender();
+  });
+}
+
+/* Call to make once the work order itself has saved, or null. Read off the form at save
+ * time, so it records what the job was really given rather than what was offered. */
+function dsPendingLink(){
+  if (DSRC.unlink) return {designId: null, mdsId: null, stamp: '', targets: {}};
+  if (!DSRC.armed || !DSRC.src) return null;
+  var t = {};
+  DSRC.rows.forEach(function(r){
+    var v = dsFormVal(r);
+    if (v !== undefined) t[r.field] = {source: r.value, used: v, same: dsSame(v, r.value, r.kind)};
+  });
+  var s = DSRC.src;
+  return {designId: s.kind === 'mds' ? null : s.rec.id, mdsId: s.kind === 'mds' ? s.rec.id : null,
+          stamp: s.rec.stamp, targets: t};
+}
+
 function bindController(isNew){
   bindRecipeBar();
+  bindDesignBar(isNew ? null : STATE.workOrder);
   E('cancelBtn').addEventListener('click', function(){ go('home'); });
   E('saveWoBtn').addEventListener('click', function(){
     var body = collectControllerForm(isNew);
     if (isNew && !body.code){ toast('Work order code is required', true); return; }
     var call = isNew ? apiPost('createWorkOrder', body) : apiPost('updateWorkOrder', Object.assign({code: STATE.workOrderCode}, body));
+    var link = dsPendingLink();
     E('saveWoBtn').disabled = true;
     call.then(function(res){
-      toast(isNew ? 'Work order created' : 'Saved');
+      if (!link) return true;
+      // The work order is saved by now, so a failed link must not read as a failed save.
+      return apiPost('linkWorkOrderSource', Object.assign({code: isNew ? body.code : STATE.workOrderCode}, link))
+        .then(function(){ return true; }, function(err){
+          if (err && err.sessionExpired) throw err;
+          toast('The work order was saved, but not its design link: ' + err.message, true);
+          return false;
+        });
+    }).then(function(linked){
+      if (linked) toast(isNew ? 'Work order created' : 'Saved');
       STATE.workOrderCode = isNew ? body.code : STATE.workOrderCode;
       if (isNew) go('addPipe', {workOrderCode: STATE.workOrderCode});
       else go('home');
